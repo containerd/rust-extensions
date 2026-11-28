@@ -63,9 +63,10 @@ pub struct Stats {
     pub pids: Pids,
     #[serde(rename = "blkio")]
     pub block_io: BlkIO,
-    /// Hugetlb stats keyed by page size, such as "2MB" or "1GB"
+    /// Hugetlb stats keyed by page size, such as "2MB" or "1GB". `None` when
+    /// runc reports none: it prints `null` for a nil map.
     #[serde(rename = "hugetlb")]
-    pub huge_tlb: HashMap<String, HugeTLB>,
+    pub huge_tlb: Option<HashMap<String, HugeTLB>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,12 +231,27 @@ mod tests {
 
         assert!(s.block_io.io_service_bytes_recursive.is_none());
 
-        assert_eq!(s.huge_tlb.len(), 2);
+        let huge_tlb = s.huge_tlb.unwrap();
+        assert_eq!(huge_tlb.len(), 2);
         for size in ["2MB", "1GB"] {
-            let h = &s.huge_tlb[size];
+            let h = &huge_tlb[size];
             assert!(h.usage.is_none());
             assert!(h.max.is_none());
             assert_eq!(h.fail_count, 0);
+        }
+    }
+
+    // A host without the hugetlb controller has no hugetlb stats, which runc
+    // prints as `null`. A missing key is accepted too.
+    #[test]
+    fn stats_without_hugetlb() {
+        let base = r#""cpu": {}, "memory": {}, "pids": {}, "blkio": {}"#;
+        for j in [
+            format!("{{{base}, \"hugetlb\": null}}"),
+            format!("{{{base}}}"),
+        ] {
+            let s: Stats = serde_json::from_str(&j).unwrap();
+            assert!(s.huge_tlb.is_none());
         }
     }
 
