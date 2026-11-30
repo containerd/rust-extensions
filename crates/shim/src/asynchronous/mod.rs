@@ -15,7 +15,9 @@
 */
 
 use std::{
+    collections::HashMap,
     env,
+    future::Future,
     os::unix::{fs::FileTypeExt, net::UnixListener},
     path::Path,
     process::{self, Stdio},
@@ -28,7 +30,7 @@ use containerd_shim_protos::{
     api::DeleteResponse,
     protobuf::{well_known_types::any::Any, Message},
     shim_async::{create_task, Client, Task},
-    ttrpc::r#async::Server,
+    ttrpc::r#async::{transport::Listener, Server, Service},
     types::introspection::RuntimeInfo,
 };
 use futures::stream::{poll_fn, BoxStream, SelectAll, StreamExt};
@@ -36,6 +38,7 @@ use libc::{SIGCHLD, SIGINT, SIGPIPE, SIGTERM};
 use log::{debug, error, info, warn};
 use nix::{
     errno::Errno,
+    fcntl::{fcntl, FcntlArg, FdFlag},
     sys::{
         signal::Signal,
         wait::{self, WaitPidFlag, WaitStatus},
@@ -201,26 +204,19 @@ where
 
             let ttrpc_address = env::var(TTRPC_ADDRESS)?;
             let publisher = RemotePublisher::new(&ttrpc_address).await?;
-            let task = Box::new(shim.create_task_service(publisher).await)
-                as Box<dyn containerd_shim_protos::shim_async::Task + Send + Sync>;
-            let task_service = create_task(Arc::from(task));
-            let Some(mut server) = create_server_with_retry(&flags).await? else {
+            let task = shim.create_task_service(publisher).await;
+            let Some(listener) = bind_listener_with_retry(&flags).await? else {
                 signal_server_started();
                 return Ok(());
             };
-            server = server.register_service(task_service);
-            server.start().await?;
-
-            signal_server_started();
-
-            info!("Shim successfully started, waiting for exit signal...");
-            tokio::spawn(async move {
-                handle_signals(signals).await;
-            });
-            shim.wait().await;
-
-            info!("Shutting down shim instance");
-            server.shutdown().await.unwrap_or_default();
+            serve(listener, create_task(Arc::new(task)), async {
+                signal_server_started();
+                info!("Shim successfully started, waiting for exit signal...");
+                tokio::spawn(handle_signals(signals));
+                shim.wait().await;
+                info!("Shutting down shim instance");
+            })
+            .await?;
 
             // NOTE: If the shim server is down(like oom killer), the address
             // socket might be leaking.
@@ -322,19 +318,34 @@ fn confine_shim(_opts: &StartOpts, _child: &mut tokio::process::Child) -> Result
     Ok(())
 }
 
-#[cfg_attr(feature = "tracing", tracing::instrument(skip_all, level = "info"))]
-async fn create_server(flags: &args::Flags) -> Result<Server> {
-    use containerd_shim_protos::ttrpc::r#async::transport::Listener;
-    let listener = start_listener(&flags.socket).await?;
+/// Serves generated ttrpc services on an already-bound Unix listener.
+///
+/// The server starts before it polls `shutdown`. When the future completes,
+/// the server stops accepting connections, disconnects clients and releases
+/// the listener. The caller owns cleanup of the socket pathname.
+///
+/// Call this inside a Tokio runtime with I/O enabled. Supply the service map
+/// returned by a generated constructor such as `shim_async::create_task`.
+pub async fn serve(
+    listener: UnixListener,
+    services: HashMap<String, Service>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    // A listener inherited across exec must not leak into the runtime's children.
+    fcntl(&listener, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
     let listener = Listener::try_from(listener).map_err(io_error!(e, "creating ttrpc listener"))?;
-    let server = Server::new().add_listener(listener);
-    Ok(server)
+    let mut server = Server::new()
+        .add_listener(listener)
+        .register_service(services);
+    server.start().await?;
+    shutdown.await;
+    server.shutdown().await?;
+    Ok(())
 }
 
-async fn create_server_with_retry(flags: &args::Flags) -> Result<Option<Server>> {
-    // Really try to create a server.
-    let server = match create_server(flags).await {
-        Ok(server) => server,
+async fn bind_listener_with_retry(flags: &args::Flags) -> Result<Option<UnixListener>> {
+    let listener = match start_listener(&flags.socket).await {
+        Ok(listener) => listener,
         Err(Error::IoError { err, .. }) if err.kind() == std::io::ErrorKind::AddrInUse => {
             // If the address is already in use then make sure it is up and running and return the address
             // This allows for running a single shim per container scenarios
@@ -343,12 +354,12 @@ async fn create_server_with_retry(flags: &args::Flags) -> Result<Option<Server>>
                 return Ok(None);
             }
             remove_socket(&flags.socket).await?;
-            create_server(flags).await?
+            start_listener(&flags.socket).await?
         }
         Err(e) => return Err(e),
     };
 
-    Ok(Some(server))
+    Ok(Some(listener))
 }
 
 fn signal_server_started() {
@@ -571,6 +582,71 @@ mod tests {
         if let Err(err) = handle.await {
             panic!("{:?}", err);
         }
+    }
+
+    #[tokio::test]
+    async fn serve_uses_the_bound_listener_and_preserves_its_path() {
+        use std::{
+            fs,
+            os::unix::net::{UnixListener, UnixStream},
+            time::Duration,
+        };
+
+        use async_trait::async_trait;
+        use containerd_shim_protos::{
+            api::{ConnectRequest, ConnectResponse},
+            shim_async::{create_task, Client, Task, TaskClient},
+            ttrpc::{context::Context, r#async::TtrpcContext},
+        };
+
+        struct Service;
+
+        #[async_trait]
+        impl Task for Service {
+            async fn connect(
+                &self,
+                _ctx: &TtrpcContext,
+                _req: ConnectRequest,
+            ) -> crate::TtrpcResult<ConnectResponse> {
+                Ok(ConnectResponse {
+                    version: "test".into(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shim.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = Client::connect(&format!("unix://{}", path.display()))
+            .await
+            .unwrap();
+
+        // Only the supplied listener can accept the already queued connection.
+        let original = dir.path().join("original.sock");
+        fs::rename(&path, &original).unwrap();
+        let _replacement = UnixListener::bind(&path).unwrap();
+        let check_rpc = async move {
+            let reply = TaskClient::new(client)
+                .connect(Context::default(), &ConnectRequest::default())
+                .await
+                .unwrap();
+            assert_eq!(reply.version, "test");
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            super::serve(listener, create_task(Arc::new(Service)), check_rpc),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(original.exists());
+        assert_eq!(
+            UnixStream::connect(original).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+        UnixStream::connect(path).expect("the replacement listener must remain reachable");
     }
 
     #[tokio::test]

@@ -123,6 +123,24 @@ async fn main() {
 
 ```
 
+## Serving on an existing Unix listener
+
+With the `async` feature, a launcher that already owns a bound Unix listener can
+pass it to `serve` along with generated ttrpc services and a shutdown future.
+This example uses a Task service and the shim's `ExitSignal`.
+
+```rust,no_run
+# use std::{os::unix::net::UnixListener, sync::Arc};
+# use containerd_shim::{protos::shim_async::Task, ExitSignal, Result};
+# async fn serve_task(listener: UnixListener, task: Arc<dyn Task + Send + Sync>, exit: ExitSignal) -> Result<()> {
+let services = containerd_shim::protos::shim_async::create_task(task);
+containerd_shim::serve(listener, services, exit.wait()).await
+# }
+```
+
+The caller handles process setup, readiness notification and removal of the
+socket pathname. `run` handles those steps for shims launched by containerd.
+
 ## How to use with containerd
 
 **Note**: All operations are in the root directory of `rust-extensions`.
