@@ -123,6 +123,11 @@ async fn main() {
 
 ```
 
+To serve additional RPCs on the task socket, implement `Shim::extra_services` and return
+the handlers from a generated ttrpc service constructor. The runner registers Task automatically.
+The [async skeleton](examples/skeleton_async.rs) serves Task `Connect` and Sandbox `PingSandbox`
+on the same socket. Build it with `cargo build -p containerd-shim --example skeleton_async --features async`.
+
 ## How to use with containerd
 
 **Note**: All operations are in the root directory of `rust-extensions`.
