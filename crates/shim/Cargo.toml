@@ -71,5 +71,6 @@ windows-sys = { version = "0.52.0", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+containerd-shim-protos = { path = "../shim-protos", version = "0.12.0", features = ["sandbox"] }
 nix = { workspace = true, features = ["term"] }
 tempfile.workspace = true
