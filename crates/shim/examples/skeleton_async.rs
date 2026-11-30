@@ -20,10 +20,15 @@ use async_trait::async_trait;
 use containerd_shim::{
     asynchronous::{run, spawn, ExitSignal, Shim},
     publisher::RemotePublisher,
-    Config, Error, Flags, StartOpts, TtrpcResult,
+    Config, Error, Flags, Services, StartOpts, TtrpcResult,
 };
 use containerd_shim_protos::{
-    api, api::DeleteResponse, shim_async::Task, ttrpc::r#async::TtrpcContext,
+    api,
+    api::DeleteResponse,
+    sandbox_api::{PingRequest, PingResponse},
+    sandbox_async::{create_sandbox, Sandbox},
+    shim_async::Task,
+    ttrpc::r#async::TtrpcContext,
 };
 use log::info;
 
@@ -56,6 +61,10 @@ impl Shim for Service {
         self.exit.wait().await;
     }
 
+    async fn extra_services(&self) -> Services {
+        create_sandbox(Arc::new(self.clone()))
+    }
+
     async fn create_task_service(&self, _publisher: RemotePublisher) -> Self::T {
         self.clone()
     }
@@ -83,6 +92,17 @@ impl Task for Service {
         info!("Shutdown request");
         self.exit.signal();
         Ok(api::Empty::default())
+    }
+}
+
+#[async_trait]
+impl Sandbox for Service {
+    async fn ping_sandbox(
+        &self,
+        _ctx: &TtrpcContext,
+        _req: PingRequest,
+    ) -> TtrpcResult<PingResponse> {
+        Ok(PingResponse::default())
     }
 }
 
