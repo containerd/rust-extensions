@@ -44,9 +44,10 @@ use log::{debug, error, warn};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 use crate::{
-    common::{create_runc, has_shared_pid_namespace, ShimExecutor, GROUP_LABELS, INIT_PID_FILE},
+    common::{create_runc, has_shared_pid_namespace, GROUP_LABELS, INIT_PID_FILE},
     info,
     processes::Process,
+    runc::ShimExecutor,
     task::TaskService,
 };
 
@@ -150,7 +151,8 @@ impl Shim for Service {
     async fn create_task_service(&self, publisher: RemotePublisher) -> Self::T {
         let (tx, rx) = channel(128);
         let exit_clone = self.exit.clone();
-        let task = TaskService::new(&self.namespace, exit_clone, tx.clone());
+        let spawner = Arc::new(ShimExecutor::for_task_service());
+        let task = TaskService::new(&self.namespace, exit_clone, tx.clone(), spawner);
         let s = monitor_subscribe(Topic::Pid)
             .await
             .expect("monitor subscribe failed");
