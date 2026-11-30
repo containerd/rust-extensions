@@ -50,5 +50,5 @@ ignored = ["libc"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cgroups-rs.workspace = true
-nix = { workspace = true, features = ["event", "inotify"] }
+nix = { workspace = true, features = ["event", "inotify", "resource"] }
 tokio-eventfd = "0.2.2"
