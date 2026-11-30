@@ -44,7 +44,7 @@ use tokio::sync::{
     mpsc::Sender, RwLock, RwLockMappedWriteGuard, RwLockReadGuard, RwLockWriteGuard,
 };
 
-use crate::{common::ShimExecutor, container::Container};
+use crate::container::Container;
 type EventSender = Sender<(String, Box<dyn MessageDyn>)>;
 
 #[cfg(target_os = "linux")]
@@ -73,9 +73,8 @@ use crate::cgroup_memory;
 /// TaskService implements the ttrpc `Task` API over the containers this shim
 /// manages.
 pub struct TaskService {
-    /// How the OCI runtime binary is launched. Defaults to [`ShimExecutor`],
-    /// which reaps through the shim's exit monitor; tests substitute a fake.
-    pub spawner: Arc<dyn Spawner + Send + Sync>,
+    /// How the OCI runtime binary is launched.
+    spawner: Arc<dyn Spawner + Send + Sync>,
     // In comparison, a Mutex does not distinguish between readers or writers that acquire the lock,
     // therefore causing any tasks waiting for the lock to become available to yield.
     // An RwLock will allow any number of readers to acquire the lock as long as a writer is not holding the lock.
@@ -86,9 +85,14 @@ pub struct TaskService {
 }
 
 impl TaskService {
-    pub fn new(ns: &str, exit: Arc<ExitSignal>, tx: EventSender) -> Self {
+    pub fn new(
+        ns: &str,
+        exit: Arc<ExitSignal>,
+        tx: EventSender,
+        spawner: Arc<dyn Spawner + Send + Sync>,
+    ) -> Self {
         Self {
-            spawner: Arc::new(ShimExecutor::default()),
+            spawner,
             containers: Arc::new(RwLock::new(Default::default())),
             namespace: ns.to_string(),
             exit,
@@ -762,9 +766,12 @@ mod tests {
             let (tx, events) = channel(128);
             let exit = Arc::new(ExitSignal::default());
 
-            let mut task = TaskService::new("runc-shim-test", exit.clone(), tx.clone());
-            task.spawner = runc.clone();
-            let task = Arc::new(task);
+            let task = Arc::new(TaskService::new(
+                "runc-shim-test",
+                exit.clone(),
+                tx.clone(),
+                runc.clone(),
+            ));
 
             // A private stand-in for the global pid monitor. The id is never
             // registered anywhere; `process_exits` only passes it to an unsubscribe

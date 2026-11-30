@@ -108,9 +108,6 @@ pub fn create_io(
     Ok(pio)
 }
 
-#[derive(Default, Debug)]
-pub struct ShimExecutor {}
-
 pub fn get_spec_from_request(
     req: &ExecProcessRequest,
 ) -> containerd_shim::Result<oci_spec::runtime::Process> {

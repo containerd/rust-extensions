@@ -45,6 +45,8 @@ use containerd_shim::{
     Error, Result,
 };
 use log::{debug, error};
+#[cfg(target_os = "linux")]
+use nix::sys::resource::{getrlimit, rlim_t, setrlimit, Resource::RLIMIT_NOFILE};
 use nix::{sys::signal::kill, unistd::Pid};
 use oci_spec::runtime::{LinuxResources, Process};
 use runc::{Command, Runc, Spawner};
@@ -58,8 +60,8 @@ use super::{
     processes::{ProcessLifecycle, ProcessTemplate},
 };
 use crate::common::{
-    check_kill_error, create_io, create_runc, receive_socket, Log, ProcessIO, ShimExecutor,
-    INIT_PID_FILE, LOG_JSON_FILE,
+    check_kill_error, create_io, create_runc, receive_socket, Log, ProcessIO, INIT_PID_FILE,
+    LOG_JSON_FILE,
 };
 
 pub type ExecProcess = ProcessTemplate<RuncExecLifecycle>;
@@ -587,15 +589,61 @@ async fn attach_console<P>(p: &mut ProcessTemplate<P>, socket: ConsoleSocket) ->
     Ok(())
 }
 
+#[derive(Default, Debug)]
+pub(crate) struct ShimExecutor {
+    #[cfg(target_os = "linux")]
+    inherited_nofile: Option<(rlim_t, rlim_t)>,
+}
+
+impl ShimExecutor {
+    pub(crate) fn for_task_service() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            inherited_nofile: raise_nofile().unwrap_or_else(|err| {
+                log::warn!("could not raise shim RLIMIT_NOFILE: {err}");
+                None
+            }),
+        }
+    }
+
+    fn spawn(&self, mut cmd: Command) -> std::io::Result<tokio::process::Child> {
+        #[cfg(target_os = "linux")]
+        if let Some((soft, hard)) = self.inherited_nofile {
+            // SAFETY: the child only reads and sets its own resource limits before exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    // Preserve any limit an operator set on the running shim.
+                    if getrlimit(RLIMIT_NOFILE)? == (hard - 1, hard) {
+                        setrlimit(RLIMIT_NOFILE, soft, hard)?;
+                    }
+                    Ok(())
+                });
+            }
+        }
+        cmd.spawn()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn raise_nofile() -> nix::Result<Option<(rlim_t, rlim_t)>> {
+    let (soft, hard) = getrlimit(RLIMIT_NOFILE)?;
+    // Like Go, use hard - 1 to distinguish our change from an explicit soft = hard.
+    let raised = hard.saturating_sub(1);
+    if soft >= raised {
+        return Ok(None);
+    }
+    setrlimit(RLIMIT_NOFILE, raised, hard)?;
+    Ok(Some((soft, hard)))
+}
+
 #[async_trait]
 impl Spawner for ShimExecutor {
     async fn execute(&self, cmd: Command) -> runc::Result<(ExitStatus, u32, String, String)> {
-        let mut cmd = cmd;
         let subscription = monitor_subscribe(Topic::Pid)
             .await
             .map_err(|e| runc::error::Error::Other(Box::new(e)))?;
         let sid = subscription.id;
-        let child = match cmd.spawn() {
+        let child = match self.spawn(cmd) {
             Ok(c) => c,
             Err(e) => {
                 monitor_unsubscribe(sid).await.unwrap_or_default();
@@ -651,6 +699,53 @@ mod tests {
 
     use super::runtime_error;
     use crate::common::LOG_JSON_FILE;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn nofile_is_raised_only_for_the_shim() {
+        use std::{env, fs::File, process::Stdio};
+
+        use nix::sys::resource::{getrlimit, rlim_t, setrlimit, Resource::RLIMIT_NOFILE};
+        use runc::Command;
+
+        use super::ShimExecutor;
+
+        // Resource limits are process-wide. Re-run just this test in a fresh process.
+        const CHILD: &str = "RUNC_SHIM_TEST_NOFILE";
+        if env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let hard = getrlimit(RLIMIT_NOFILE).unwrap().1.min(4096);
+        let soft = hard / 4;
+        setrlimit(RLIMIT_NOFILE, soft, hard).unwrap();
+        let executor = ShimExecutor::for_task_service();
+        assert_eq!(getrlimit(RLIMIT_NOFILE).unwrap(), (hard - 1, hard));
+        let file = File::open("/dev/null").unwrap();
+        let _high_fd = rustix::io::fcntl_dupfd_cloexec(&file, soft as i32).unwrap();
+
+        async fn check_child(executor: &ShimExecutor, soft: rlim_t, hard: rlim_t) {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "ulimit -Sn && ulimit -Hn"])
+                .stdout(Stdio::piped());
+            let child = executor.spawn(cmd).unwrap();
+            let output = child.wait_with_output().await.unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, format!("{soft}\n{hard}\n").as_bytes());
+        }
+        check_child(&executor, soft, hard).await;
+        assert_eq!(getrlimit(RLIMIT_NOFILE).unwrap(), (hard - 1, hard));
+
+        // An operator's later change to the shim should pass through to runc.
+        setrlimit(RLIMIT_NOFILE, soft * 2, hard).unwrap();
+        check_child(&executor, soft * 2, hard).await;
+    }
 
     fn command_failed() -> ::runc::error::Error {
         ::runc::error::Error::CommandFailed {
