@@ -15,7 +15,7 @@
 */
 
 pub mod sandbox {
-    pub use crate::types::sandbox::Sandbox;
+    pub use crate::types::sandbox::{CheckpointSandboxContainer, RestoreSandboxContainer, Sandbox};
 
     include!(concat!(env!("OUT_DIR"), "/sandbox/sandbox.rs"));
 }
