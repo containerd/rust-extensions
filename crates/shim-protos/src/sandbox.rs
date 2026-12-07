@@ -15,7 +15,10 @@
 */
 
 pub mod sandbox {
-    pub use crate::types::sandbox::{CheckpointSandboxContainer, RestoreSandboxContainer, Sandbox};
+    pub use crate::types::sandbox::{
+        CheckpointSandboxContainer, PodCheckpointMetadata, RestoreSandboxContainer, Sandbox,
+        SandboxCheckpointCapabilities, SandboxPrepareRestoreOptions, SandboxRestoreContainer,
+    };
 
     include!(concat!(env!("OUT_DIR"), "/sandbox/sandbox.rs"));
 }

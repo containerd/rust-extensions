@@ -80,6 +80,17 @@ service Sandbox {
   rpc RestoreSandbox(RestoreSandboxRequest) returns (RestoreSandboxResponse);
 }
 
+// Additional Pod operation lifecycle and deferred container preparation.
+service Checkpoint {
+  // Fence and join native work while preserving workloads for ordinary stop.
+  rpc QuiesceCheckpoint(CancelOperationRequest) returns (CancelOperationResponse);
+  rpc QuiesceRestore(CancelOperationRequest) returns (CancelOperationResponse);
+  // Success fences delayed requests and confirms backend work and recovery ended.
+  rpc CancelCheckpoint(CancelOperationRequest) returns (CancelOperationResponse);
+  rpc CancelRestore(CancelOperationRequest) returns (CancelOperationResponse);
+  rpc Capabilities(CheckpointCapabilitiesRequest) returns (CheckpointCapabilitiesResponse);
+}
+
 message CreateSandboxRequest {
   string sandbox_id = 1;
   string bundle_path = 2;
@@ -87,6 +98,7 @@ message CreateSandboxRequest {
   google.protobuf.Any options = 4;
   string netns_path = 5;
   map<string, string> annotations = 6;
+  containerd.types.SandboxPrepareRestoreOptions prepare_restore = 7;
 }
 
 message CreateSandboxResponse {}
@@ -218,4 +230,23 @@ message RestoreSandboxResponse {
   google.protobuf.Any spec = 3;
   // Extensions are optional feature data, keyed by a unique name.
   map<string, google.protobuf.Any> extensions = 4;
+}
+
+// The namespace is transported using the ordinary containerd namespace metadata.
+// Cancellation of an unknown operation must persist a fence before succeeding.
+message CancelOperationRequest {
+  string sandbox_id = 1;
+  string operation_id = 2;
+}
+
+message CancelOperationResponse {}
+
+message CheckpointCapabilitiesRequest {
+  string runtime_name = 1;
+  string runtime_handler = 2;
+  google.protobuf.Any runtime_options = 3;
+}
+
+message CheckpointCapabilitiesResponse {
+  containerd.types.SandboxCheckpointCapabilities capabilities = 1;
 }
