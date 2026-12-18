@@ -108,7 +108,7 @@ cfg_windows! {
         Storage::FileSystem::FILE_FLAG_OVERLAPPED
     };
 
-    static mut SEMAPHORE: HANDLE = 0 as HANDLE;
+    static mut SEMAPHORE: HANDLE = ptr::null_mut();
     const MAX_SEM_COUNT: i32 = 255;
 }
 
@@ -372,14 +372,14 @@ fn setup_signals(_config: &Config) -> Option<AppSignals> {
     {
         unsafe {
             SEMAPHORE = CreateSemaphoreA(ptr::null_mut(), 0, MAX_SEM_COUNT, ptr::null());
-            if SEMAPHORE == 0 {
+            if SEMAPHORE.is_null() {
                 panic!("Failed to create semaphore: {}", io::Error::last_os_error());
             }
 
             if SetConsoleCtrlHandler(Some(signal_handler), 1) == 0 {
                 let e = io::Error::last_os_error();
                 CloseHandle(SEMAPHORE);
-                SEMAPHORE = 0 as HANDLE;
+                SEMAPHORE = ptr::null_mut();
                 panic!("Failed to set console handler: {}", e);
             }
         }
@@ -495,7 +495,7 @@ fn remove_socket(address: &str) -> Result<()> {
             .custom_flags(FILE_FLAG_OVERLAPPED);
         if let Ok(f) = opts.open(address) {
             info!("attempting to remove existing named pipe: {}", address);
-            unsafe { CloseHandle(f.as_raw_handle() as isize) };
+            unsafe { CloseHandle(f.as_raw_handle()) };
         }
     }
 

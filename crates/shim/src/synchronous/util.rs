@@ -152,7 +152,7 @@ pub(crate) fn setup_debugger_event() {
 }
 
 #[cfg(target_os = "windows")]
-fn create_event(name: String) -> crate::Result<isize> {
+fn create_event(name: String) -> crate::Result<windows_sys::Win32::Foundation::HANDLE> {
     use std::{ffi::OsStr, io, os::windows::prelude::OsStrExt};
 
     use windows_sys::Win32::System::Threading::CreateEventW;
@@ -163,9 +163,10 @@ fn create_event(name: String) -> crate::Result<isize> {
         .collect::<Vec<_>>();
 
     let result = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, name.as_ptr()) };
-    match result {
-        0 => Err(Error::Other(io::Error::last_os_error().to_string())),
-        _ => Ok(result),
+    if result.is_null() {
+        Err(Error::Other(io::Error::last_os_error().to_string()))
+    } else {
+        Ok(result)
     }
 }
 
