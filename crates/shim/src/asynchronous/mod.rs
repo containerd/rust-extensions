@@ -15,6 +15,7 @@
 */
 
 use std::{
+    collections::HashMap,
     env,
     os::unix::{fs::FileTypeExt, net::UnixListener},
     path::Path,
@@ -28,7 +29,7 @@ use containerd_shim_protos::{
     api::DeleteResponse,
     protobuf::{well_known_types::any::Any, Message},
     shim_async::{create_task, Client, Task},
-    ttrpc::r#async::Server,
+    ttrpc::r#async::{Server, Service},
     types::introspection::RuntimeInfo,
 };
 use futures::stream::{poll_fn, BoxStream, SelectAll, StreamExt};
@@ -60,6 +61,9 @@ pub mod io;
 pub mod monitor;
 pub mod publisher;
 pub mod util;
+
+/// Additional RPC handlers returned by generated ttrpc service constructors.
+pub type Services = HashMap<String, Service>;
 
 /// Asynchronous Main shim interface that must be implemented by all async shims.
 ///
@@ -95,6 +99,15 @@ pub trait Shim {
 
     /// Create the task service object asynchronously.
     async fn create_task_service(&self, publisher: RemotePublisher) -> Self::T;
+
+    /// Additional ttrpc services to serve on the task socket. The default is empty.
+    ///
+    /// Called once after binding a new listener and before starting the server.
+    /// Return the handlers from a generated service constructor, such as
+    /// `create_sandbox`. The runner registers the task service separately.
+    async fn extra_services(&self) -> Services {
+        Services::default()
+    }
 
     /// Describes the runtime to containerd, which asks with the `-info` action
     /// before any shim instance exists. `options` carries the runtime options
@@ -201,14 +214,14 @@ where
 
             let ttrpc_address = env::var(TTRPC_ADDRESS)?;
             let publisher = RemotePublisher::new(&ttrpc_address).await?;
-            let task = Box::new(shim.create_task_service(publisher).await)
-                as Box<dyn containerd_shim_protos::shim_async::Task + Send + Sync>;
-            let task_service = create_task(Arc::from(task));
-            let Some(mut server) = create_server_with_retry(&flags).await? else {
+            let Some(server) = create_server_with_retry(&flags).await? else {
                 signal_server_started();
                 return Ok(());
             };
-            server = server.register_service(task_service);
+            let task = shim.create_task_service(publisher).await;
+            let mut server = server
+                .register_service(shim.extra_services().await)
+                .register_service(create_task(Arc::new(task)));
             server.start().await?;
 
             signal_server_started();
