@@ -214,14 +214,15 @@ where
 
             let ttrpc_address = env::var(TTRPC_ADDRESS)?;
             let publisher = RemotePublisher::new(&ttrpc_address).await?;
+            let task = shim.create_task_service(publisher).await;
+            let task_service = create_task(Arc::new(task));
             let Some(server) = create_server_with_retry(&flags).await? else {
                 signal_server_started();
                 return Ok(());
             };
-            let task = shim.create_task_service(publisher).await;
             let mut server = server
                 .register_service(shim.extra_services().await)
-                .register_service(create_task(Arc::new(task)));
+                .register_service(task_service);
             server.start().await?;
 
             signal_server_started();
