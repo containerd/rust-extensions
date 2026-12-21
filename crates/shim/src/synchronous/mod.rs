@@ -301,14 +301,15 @@ where
 
             let ttrpc_address = env::var(TTRPC_ADDRESS)?;
             let publisher = publisher::RemotePublisher::new(&ttrpc_address)?;
+            let task = shim.create_task_service(publisher);
+            let task_service = create_task(Arc::new(task));
             let Some(server) = create_server_with_retry(&flags)? else {
                 signal_server_started();
                 return Ok(());
             };
-            let task = shim.create_task_service(publisher);
             let mut server = server
                 .register_service(shim.extra_services())
-                .register_service(create_task(Arc::new(task)));
+                .register_service(task_service);
             server.start()?;
 
             signal_server_started();
