@@ -49,7 +49,7 @@ use log::{debug, error};
 use nix::sys::resource::{getrlimit, rlim_t, setrlimit, Resource::RLIMIT_NOFILE};
 use nix::{sys::signal::kill, unistd::Pid};
 use oci_spec::runtime::{LinuxResources, Process};
-use runc::{Command, Runc, Spawner};
+use runc::{io::Io, Command, Runc, Spawner};
 use tokio::{
     fs::{remove_file, File},
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
@@ -60,7 +60,7 @@ use super::{
     processes::{ProcessLifecycle, ProcessTemplate},
 };
 use crate::common::{
-    check_kill_error, create_io, create_runc, receive_socket, Log, ProcessIO, INIT_PID_FILE,
+    check_kill_error, check_stdio, create_io, create_runc, receive_socket, Log, INIT_PID_FILE,
     LOG_JSON_FILE,
 };
 
@@ -118,6 +118,7 @@ impl InitProcess {
     }
 
     async fn create_container(&mut self) -> Result<()> {
+        check_stdio(&self.stdio)?;
         let opts = &self.lifecycle.opts;
         let bundle = self.lifecycle.bundle.clone();
         let pid_path = Path::new(&bundle).join(INIT_PID_FILE);
@@ -131,11 +132,11 @@ impl InitProcess {
             create_opts.console_socket = Some(s.path.to_owned());
             Some(s)
         } else {
-            let pio = create_io(&self.id, opts.io_uid, opts.io_gid, &self.stdio)?;
-            create_opts.io = pio.io.as_ref().cloned();
+            let io = create_io(&self.id, opts.io_uid, opts.io_gid, &self.stdio)?;
+            create_opts.io = Some(io.clone());
             // Open the fifos before creating the container, so a bad fifo
             // fails without leaving a container behind.
-            copy_io(&pio, &self.stdio, &self.io_tasks).await?;
+            copy_io(io.as_ref(), &self.stdio, &self.io_tasks).await?;
             None
         };
 
@@ -403,6 +404,7 @@ pub struct RuncExecLifecycle {
 
 impl RuncExecLifecycle {
     async fn start_exec(&self, p: &mut ExecProcess) -> containerd_shim::Result<()> {
+        check_stdio(&p.stdio)?;
         let bundle = self.bundle.to_string();
         let pid_path = Path::new(&bundle).join(format!("{}.pid", &p.id));
         let mut exec_opts = runc::options::ExecOpts {
@@ -416,11 +418,11 @@ impl RuncExecLifecycle {
             exec_opts.console_socket = Some(s.path.to_owned());
             Some(s)
         } else {
-            let pio = create_io(&p.id, self.io_uid, self.io_gid, &p.stdio)?;
-            exec_opts.io = pio.io.as_ref().cloned();
+            let io = create_io(&p.id, self.io_uid, self.io_gid, &p.stdio)?;
+            exec_opts.io = Some(io.clone());
             // Open the fifos before starting the process, so a bad fifo fails
             // without leaving a process behind.
-            copy_io(&pio, &p.stdio, &p.io_tasks).await?;
+            copy_io(io.as_ref(), &p.stdio, &p.io_tasks).await?;
             None
         };
         //TODO  checkpoint support
@@ -555,10 +557,7 @@ async fn copy_console(
     Ok(console)
 }
 
-pub async fn copy_io(pio: &ProcessIO, stdio: &Stdio, io_tasks: &IoTasks) -> Result<()> {
-    let Some(io) = &pio.io else {
-        return Ok(());
-    };
+pub async fn copy_io(io: &dyn Io, stdio: &Stdio, io_tasks: &IoTasks) -> Result<()> {
     if !stdio.stdin.is_empty() {
         debug!("copy_io: pipe stdin from {}", stdio.stdin.as_str());
         let w = io.stdin().ok_or_else(|| other!("no pipe for stdin"))?;

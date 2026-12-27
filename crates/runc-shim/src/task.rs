@@ -1590,6 +1590,56 @@ mod tests {
         );
     }
 
+    /// A log uri, as `ctr run --log-uri` sends, is refused before the runtime
+    /// runs, so no container is left behind.
+    #[tokio::test]
+    async fn create_with_log_uri() {
+        let shim = TestShim::new().await;
+        for terminal in [false, true] {
+            let mut req = shim.create_request("log-uri");
+            req.stdout = "file:///var/log/c.log".to_string();
+            req.stderr = req.stdout.clone();
+            req.terminal = terminal;
+
+            // The fake runtime never connects to a console socket.
+            let context = ctx();
+            let created = shim.task.create(&context, req);
+            let err = tokio::time::timeout(Duration::from_secs(5), created)
+                .await
+                .expect("create went on to wait for a console")
+                .expect_err("a log uri is not supported");
+            assert_eq!(code_of(&err), Some(Code::INVALID_ARGUMENT), "{err}");
+        }
+        assert!(shim.runc.calls_for("create").is_empty());
+    }
+
+    /// An exec with a log uri is refused at Start, before the runtime runs,
+    /// and can still be deleted.
+    #[tokio::test]
+    async fn start_exec_with_log_uri() {
+        let shim = TestShim::new().await;
+        shim.start_container("log-uri").await;
+        for (exec_id, terminal) in [("e1", false), ("e2", true)] {
+            let mut req = exec_request("log-uri", exec_id);
+            req.stdout = "file:///var/log/e.log".to_string();
+            req.terminal = terminal;
+            shim.task.exec(&ctx(), req).await.expect("exec");
+
+            let context = ctx();
+            let started = shim.task.start(&context, start_request("log-uri", exec_id));
+            let err = tokio::time::timeout(Duration::from_secs(5), started)
+                .await
+                .expect("start went on to wait for a console")
+                .expect_err("a log uri is not supported");
+            assert_eq!(code_of(&err), Some(Code::INVALID_ARGUMENT), "{err}");
+            shim.task
+                .delete(&ctx(), delete_request("log-uri", exec_id))
+                .await
+                .expect("delete the refused exec");
+        }
+        assert!(shim.runc.calls_for("exec").is_empty());
+    }
+
     #[tokio::test]
     async fn kill_error_mapping() {
         let shim = TestShim::new().await;

@@ -53,7 +53,6 @@ pub const GROUP_LABELS: [&str; 2] = [
 ];
 pub const INIT_PID_FILE: &str = "init.pid";
 pub const LOG_JSON_FILE: &str = "log.json";
-pub const FIFO_SCHEME: &str = "fifo";
 
 #[derive(Deserialize)]
 pub struct Log {
@@ -61,51 +60,53 @@ pub struct Log {
     pub msg: String,
 }
 
-#[derive(Default)]
-pub struct ProcessIO {
-    pub io: Option<Arc<dyn Io>>,
+/// Refuses stdio that isn't the absolute path of a fifo, such as the `file:`
+/// and `binary:` uris containerd's clients send to log to a file or a program:
+/// the shim only copies to and from fifos.
+pub fn check_stdio(stdio: &Stdio) -> containerd_shim::Result<()> {
+    for (name, value) in [
+        ("stdin", &stdio.stdin),
+        ("stdout", &stdio.stdout),
+        ("stderr", &stdio.stderr),
+    ] {
+        if !value.is_empty() && !value.starts_with('/') {
+            return Err(Error::InvalidArgument(format!(
+                "unsupported {name} {value:?}: only absolute fifo paths are supported"
+            )));
+        }
+    }
+    Ok(())
 }
 
+/// The io driver for a process without a terminal.
 pub fn create_io(
     id: &str,
     io_uid: u32,
     io_gid: u32,
     stdio: &Stdio,
-) -> containerd_shim::Result<ProcessIO> {
-    let mut pio = ProcessIO::default();
+) -> containerd_shim::Result<Arc<dyn Io>> {
     if stdio.is_null() {
         let nio = NullIo::new().map_err(io_error!(e, "new Null Io"))?;
-        pio.io = Some(Arc::new(nio));
-        return Ok(pio);
+        return Ok(Arc::new(nio));
     }
-    // No scheme means a fifo.
-    let scheme = stdio
-        .stdout
-        .trim()
-        .split_once("://")
-        .map_or(FIFO_SCHEME, |(scheme, _)| scheme);
-
-    if scheme == FIFO_SCHEME {
-        debug!(
-            "create pipe io for container {}, stdin: {}, stdout: {}, stderr: {}",
-            id,
-            stdio.stdin.as_str(),
-            stdio.stdout.as_str(),
-            stdio.stderr.as_str()
-        );
-        // The process writes to pipes the shim owns and the shim copies into
-        // containerd's fifos. Handing the fifos to the process directly would
-        // leave the shim nothing to close on delete, so a child that outlived
-        // the process would keep containerd waiting on them.
-        let opts = IoOption {
-            open_stdin: !stdio.stdin.is_empty(),
-            open_stdout: !stdio.stdout.is_empty(),
-            open_stderr: !stdio.stderr.is_empty(),
-        };
-        let io = PipedIo::new(io_uid, io_gid, &opts).map_err(io_error!(e, "create pipes"))?;
-        pio.io = Some(Arc::new(io));
-    }
-    Ok(pio)
+    debug!(
+        "create pipe io for container {}, stdin: {}, stdout: {}, stderr: {}",
+        id,
+        stdio.stdin.as_str(),
+        stdio.stdout.as_str(),
+        stdio.stderr.as_str()
+    );
+    // The process writes to pipes the shim owns and the shim copies into
+    // containerd's fifos. Handing the fifos to the process directly would
+    // leave the shim nothing to close on delete, so a child that outlived
+    // the process would keep containerd waiting on them.
+    let opts = IoOption {
+        open_stdin: !stdio.stdin.is_empty(),
+        open_stdout: !stdio.stdout.is_empty(),
+        open_stderr: !stdio.stderr.is_empty(),
+    };
+    let io = PipedIo::new(io_uid, io_gid, &opts).map_err(io_error!(e, "create pipes"))?;
+    Ok(Arc::new(io))
 }
 
 pub fn get_spec_from_request(
@@ -245,7 +246,9 @@ pub(crate) mod tests {
         LinuxNamespace, LinuxNamespaceBuilder, LinuxNamespaceType, Process, Spec,
     };
 
-    use super::{check_kill_error, create_io, get_spec_from_request, has_shared_pid_namespace};
+    use super::{
+        check_kill_error, check_stdio, create_io, get_spec_from_request, has_shared_pid_namespace,
+    };
 
     /// The pipes are chowned to the io owner, which an unprivileged test can
     /// only do for itself.
@@ -399,8 +402,8 @@ pub(crate) mod tests {
         assert!(stdio.is_null());
 
         let (uid, gid) = io_owner();
-        let pio = create_io("id", uid, gid, &stdio).expect("create io");
-        assert!(pio.io.is_some(), "null stdio still needs a driver");
+        let io = create_io("id", uid, gid, &stdio).expect("create io");
+        assert!(io.stdin().is_none() && io.stdout().is_none() && io.stderr().is_none());
     }
 
     // The pipe ends register with the tokio reactor, hence the runtime.
@@ -410,21 +413,32 @@ pub(crate) mod tests {
         assert!(!stdio.is_null());
 
         let (uid, gid) = io_owner();
-        let pio = create_io("id", uid, gid, &stdio).expect("create io");
-        let io = pio.io.as_ref().expect("piped io");
+        let io = create_io("id", uid, gid, &stdio).expect("create io");
         assert!(io.stdin().is_some() && io.stdout().is_some() && io.stderr().is_some());
     }
 
-    /// Documents current behaviour, which is not obviously the intended one: a
-    /// non-fifo scheme yields no io driver, so nothing is wired up and the
-    /// container's output goes nowhere. Recorded so a fix shows up here as a
-    /// deliberate change.
-    #[test]
-    fn io_scheme() {
-        let stdio = Stdio::new("", "binary:///usr/bin/log", "", false);
+    // -----------------------------------------------------------------------
+    // check_stdio: refusing what the shim can't copy to or from
+    // -----------------------------------------------------------------------
 
-        let (uid, gid) = io_owner();
-        let pio = create_io("id", uid, gid, &stdio).expect("create io");
-        assert!(pio.io.is_none());
+    #[test]
+    fn stdio_uri() {
+        let uri = "file:///var/log/c.log";
+        for (name, stdio) in [
+            ("stdin", Stdio::new(uri, "", "", false)),
+            ("stdout", Stdio::new("", uri, "", false)),
+            ("stderr", Stdio::new("", "/run/out", uri, false)),
+            ("stdout", Stdio::new("", uri, "", true)),
+            ("stdout", Stdio::new("", "fifo:///run/out", "", false)),
+            ("stdout", Stdio::new("", "file:/var/log/c.log", "", false)),
+        ] {
+            match check_stdio(&stdio) {
+                Err(Error::InvalidArgument(msg)) => assert!(msg.contains(name), "{msg}"),
+                other => panic!("{stdio:?} gave {other:?}"),
+            }
+        }
+
+        check_stdio(&Stdio::default()).expect("no stdio");
+        check_stdio(&Stdio::new("/run/in", "/run/out", "/run/err", false)).expect("fifo paths");
     }
 }
