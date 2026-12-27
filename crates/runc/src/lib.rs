@@ -196,10 +196,11 @@ impl Runc {
     ) -> Result<Response> {
         let mut cmd = Command::new(&self.command);
 
-        // Default to piped stdio; an Io driver may override them below.
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        // Without an Io driver, capture the output. With one, the streams it leaves
+        // unset go to /dev/null: the container would inherit a capture pipe and hold
+        // it open until it exits, blocking create and exec.
+        let output_to = || if io.is_some() { Stdio::null() } else { Stdio::piped() };
+        cmd.stdin(Stdio::null()).stdout(output_to()).stderr(output_to());
 
         // NOTIFY_SOCKET introduces a special behavior in runc but should only be set
         // if invoked from systemd.
@@ -440,9 +441,9 @@ mod tests {
 
     use crate::{
         error::Error,
-        io::{InheritedStdIo, PipedStdIo},
+        io::{InheritedStdIo, IoOption, PipedIo, PipedStdIo, FIFO},
         options::{CreateOpts, DeleteOpts, ExecOpts, GlobalOpts},
-        Runc,
+        Io, Runc,
     };
 
     fn client(command: &str) -> Runc {
@@ -472,10 +473,10 @@ mod tests {
             .unwrap()
     }
 
-    /// Assert a call against [fail_client] surfaced the exit status rather than succeeding.
+    /// Assert that a call failed with exit status 1 and that no output was captured.
     fn assert_command_failed<T: std::fmt::Debug>(res: crate::Result<T>) {
         match res {
-            Ok(v) => panic!("fail_client unexpectedly succeeded: {:?}", v),
+            Ok(v) => panic!("the command unexpectedly succeeded: {:?}", v),
             Err(Error::CommandFailed {
                 status,
                 stdout,
@@ -485,7 +486,7 @@ mod tests {
                 assert!(stdout.is_empty(), "unexpected stdout: {}", stdout);
                 assert!(stderr.is_empty(), "unexpected stderr: {}", stderr);
             }
-            Err(e) => panic!("unexpected error from fail_client: {:?}", e),
+            Err(e) => panic!("unexpected error: {:?}", e),
         }
     }
 
@@ -580,6 +581,36 @@ mod tests {
                 assert_ne!(res.pid, 0);
                 assert!(res.status.success());
                 assert!(!res.output.is_empty(), "piped stdio should capture the echo");
+            }
+
+            /// A stream the Io driver leaves out is not captured either. The container
+            /// would inherit the pipe, and create would wait for the container to exit.
+            #[$test]
+            $($maybe_async)? fn test_absent_streams() {
+                let (uid, gid) = (nix::unistd::getuid(), nix::unistd::getgid());
+                let absent = IoOption { open_stdin: true, open_stdout: false, open_stderr: false };
+                let piped = PipedIo::new(uid.as_raw(), gid.as_raw(), &absent).unwrap();
+                let fifo = FIFO { stdin: None, stdout: None, stderr: None };
+                let ios: [Arc<dyn Io>; 2] = [Arc::new(piped), Arc::new(fifo)];
+
+                // Complains about its arguments on stderr, which is captured without a driver.
+                let cat = client("/bin/cat");
+                match maybe_await!(cat.create("fake-id", "fake-bundle", None)) {
+                    Err(Error::CommandFailed { stderr, .. }) => assert!(!stderr.is_empty()),
+                    res => panic!("unexpected result: {res:?}"),
+                }
+                for io in ios {
+                    let mut opts = CreateOpts::new();
+                    opts.io = Some(io.clone());
+                    let res = maybe_await!(echo_client().create("fake-id", "fake-bundle", Some(&opts)))
+                        .expect("/bin/echo failed");
+                    assert!(res.output.is_empty(), "{io:?} left stdout captured");
+
+                    assert_command_failed(maybe_await!(cat.create("fake-id", "fake-bundle", Some(&opts))));
+                    let mut opts = ExecOpts::new();
+                    opts.io = Some(io);
+                    assert_command_failed(maybe_await!(cat.exec("fake-id", &dummy_process(), Some(&opts))));
+                }
             }
         };
     }

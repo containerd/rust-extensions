@@ -47,6 +47,7 @@ pub trait Io: Debug + Send + Sync {
 
     /// Set IO for passed command.
     /// Read side of stdin, write side of stdout and write side of stderr should be provided to command.
+    /// Streams left unset go to /dev/null.
     async fn set(&self, cmd: &mut Command) -> Result<()>;
 
     /// Only close write side (should be stdout/err "from" runc process)
