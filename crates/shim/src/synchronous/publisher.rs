@@ -19,11 +19,14 @@
 //! As in the Go shim publisher, a forward that fails because the connection to containerd is
 //! gone (for example because containerd restarted) reconnects and resends once. An event that
 //! still can't be sent, or whose forward timed out, is requeued on a background thread, which
-//! retries it with growing delays and drops it after a few tries. A forward that timed out, or
+//! retries it with growing delays and drops it after a few tries. An event over the ttrpc message
+//! size limit can never be sent, so it is not requeued. A forward that timed out, or
 //! whose connection closed before the reply, may already have reached containerd, so containerd
 //! can receive an event more than once, and a requeued event can reach containerd after later
 //! ones. Unlike in Go, an error status returned by containerd is not retried.
 
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::{
     collections::VecDeque,
     sync::{
@@ -35,7 +38,7 @@ use std::{
 };
 
 use client::{
-    protobuf::MessageDyn,
+    protobuf::{self, Message, MessageDyn},
     shim::{event::Envelope, events},
     ttrpc::{self, context::Context},
     types::empty,
@@ -55,8 +58,13 @@ use crate::{
 #[cfg(windows)]
 const RETRY_COUNT: i32 = 3;
 
-/// Timeout of a forward request when the caller's context has none. The test value only keeps the
-/// tests short.
+/// ttrpc service and method of a forward request, as in the generated `EventsClient`.
+const FORWARD_SERVICE: &str = "containerd.services.events.ttrpc.v1.Events";
+const FORWARD_METHOD: &str = "Forward";
+
+/// Timeout of a forward request when the caller's context has none, and the longest timeout of a
+/// background retry, so that a stalled retry can't hold up the events behind it for long. The test
+/// value only keeps the tests short.
 const FORWARD_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
@@ -109,7 +117,7 @@ impl RemotePublisher {
         let worker = inner.clone();
         thread::Builder::new()
             .name("shim-publisher".to_owned())
-            .spawn(move || worker.process_queue(receiver))
+            .spawn(move || worker.process_queue(receiver, QUEUE_SIZE))
             .map_err(io_error!(e, "spawn publisher retry thread"))?;
 
         Ok(RemotePublisher { inner, requeue })
@@ -139,6 +147,24 @@ impl RemotePublisher {
                 }
             }
             Err(other!("failed to connect to {}", address.as_ref()))
+        }
+    }
+
+    /// Like `connect`, but wait at most `timeout` for a server that isn't accepting connections.
+    fn connect_timeout(address: &str, timeout: Duration) -> Result<Client> {
+        #[cfg(target_os = "linux")]
+        {
+            let fd = connect_unix_timeout(address, timeout)?;
+            // Client::new() takes ownership of the RawFd.
+            Client::new(fd.into_raw_fd()).map_err(|err| err.into())
+        }
+
+        // Elsewhere connecting doesn't wait for the server: macOS refuses the connection when the
+        // listen backlog is full, and on Windows `connect` only retries a busy pipe briefly.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = timeout;
+            Self::connect(address)
         }
     }
 
@@ -181,6 +207,11 @@ impl RemotePublisher {
         };
 
         let topic = req.envelope().topic().to_owned();
+        let ctx = with_max_timeout(ctx, FORWARD_TIMEOUT);
+        if is_oversized(&ctx, &req) {
+            error!("failed to publish event {topic}, dropping it as it is too large: {err}");
+            return Err(err);
+        }
         let item = Item { ctx, req, count: 1 };
         match self.requeue.try_send(item) {
             Ok(()) => warn!("failed to publish event {topic}, will retry: {err}"),
@@ -196,8 +227,11 @@ impl RemotePublisher {
 }
 
 impl Inner {
-    /// Forward `req`. If the connection is gone, reconnect and resend once.
+    /// Forward `req`. If the connection is gone, reconnect and resend once. The timeout of `ctx`,
+    /// which must have one, covers all of it.
     fn forward(&self, ctx: &Context, req: &events::ForwardRequest) -> ttrpc::Result<empty::Empty> {
+        let start = Instant::now();
+        let timeout = Duration::from_nanos(ctx.timeout_nano.max(0) as u64);
         // Clone the client so that the lock isn't held during the request.
         let (generation, client) = self.client.lock().unwrap().clone();
         match client.forward(ctx.clone(), req) {
@@ -206,29 +240,47 @@ impl Inner {
             }
             res => return res,
         }
-        self.reconnect(generation)?.forward(ctx.clone(), req)
+
+        let client = self.reconnect(generation, timeout.saturating_sub(start.elapsed()))?;
+        match with_remaining_timeout(ctx, timeout.saturating_sub(start.elapsed())) {
+            Some(ctx) => client.forward(ctx, req),
+            None => Err(ttrpc::Error::Others(format!(
+                "timed out after reconnecting to {}",
+                self.address
+            ))),
+        }
     }
 
     /// Replace the client of `generation`, which lost its connection. If another thread already
-    /// replaced it, use that thread's client instead of connecting again.
-    fn reconnect(&self, generation: u64) -> ttrpc::Result<EventsClient> {
-        let mut current = self.client.lock().unwrap();
-        if current.0 != generation {
-            return Ok(current.1.clone());
+    /// replaced it, use that thread's client instead.
+    fn reconnect(&self, generation: u64, timeout: Duration) -> ttrpc::Result<EventsClient> {
+        {
+            let current = self.client.lock().unwrap();
+            if current.0 != generation {
+                return Ok(current.1.clone());
+            }
         }
-        let client = RemotePublisher::connect(&self.address)
+        // Connecting can block, so don't hold the lock. Threads that get here together each
+        // connect, and the first one to finish wins. The others drop their connection, which on
+        // Windows ttrpc only closes once containerd closes its end.
+        let client = RemotePublisher::connect_timeout(&self.address, timeout)
             .map(EventsClient::new)
             // Report it as a connection error, so that the event is requeued.
             .map_err(|e| {
                 ttrpc::Error::Socket(format!("failed to reconnect to {}: {}", self.address, e))
             })?;
+        let mut current = self.client.lock().unwrap();
+        if current.0 != generation {
+            return Ok(current.1.clone());
+        }
         *current = (generation + 1, client.clone());
         Ok(client)
     }
 
     /// Retry requeued events until the publisher is dropped and no events are left. Events still
-    /// waiting when the publisher is dropped keep their remaining retries.
-    fn process_queue(&self, receiver: Receiver<Item>) {
+    /// waiting when the publisher is dropped keep their remaining retries. At most `capacity`
+    /// events wait at a time.
+    fn process_queue(&self, receiver: Receiver<Item>, capacity: usize) {
         // Events waiting to be retried, with the time of their next try, in the order they failed.
         let mut pending: VecDeque<(Instant, Item)> = VecDeque::new();
         let mut open = true;
@@ -248,7 +300,7 @@ impl Inner {
                 }
             };
             match received {
-                Ok(item) if pending.len() >= QUEUE_SIZE => error!(
+                Ok(item) if pending.len() >= capacity => error!(
                     "dropping event {} as the retry queue is full",
                     item.req.envelope().topic()
                 ),
@@ -312,9 +364,8 @@ fn is_connection_error(err: &ttrpc::Error) -> bool {
 /// failure of the client itself (`Others`), which includes a timeout. An error status returned by
 /// containerd (`RpcStatus`) is not.
 ///
-/// Like the Go shim, this also retries client failures that can't succeed, such as a request over
-/// the ttrpc message size limit, until the event is dropped: telling them apart from a timeout
-/// would mean matching ttrpc's error messages.
+/// `Others` also covers a request over the ttrpc message size limit, which can't succeed:
+/// `is_oversized` tells it apart.
 fn is_retryable(err: &ttrpc::Error) -> bool {
     is_connection_error(err) || matches!(err, ttrpc::Error::Others(_))
 }
@@ -324,6 +375,85 @@ fn with_default_timeout(mut ctx: Context) -> Context {
         ctx.timeout_nano = FORWARD_TIMEOUT.as_nanos() as i64;
     }
     ctx
+}
+
+/// `ctx` with `remaining` as its timeout, or `None` if no time remains: a zero timeout would mean
+/// no timeout.
+fn with_remaining_timeout(ctx: &Context, remaining: Duration) -> Option<Context> {
+    if remaining.is_zero() {
+        return None;
+    }
+    let mut ctx = ctx.clone();
+    ctx.timeout_nano = remaining.as_nanos() as i64;
+    Some(ctx)
+}
+
+fn with_max_timeout(mut ctx: Context, max: Duration) -> Context {
+    ctx.timeout_nano = ctx.timeout_nano.min(max.as_nanos() as i64);
+    ctx
+}
+
+/// Whether the ttrpc client refuses to send `req` because the encoded request, with its envelope
+/// and metadata, is over the message size limit.
+fn is_oversized(ctx: &Context, req: &events::ForwardRequest) -> bool {
+    let request = ttrpc::Request {
+        service: FORWARD_SERVICE.to_owned(),
+        method: FORWARD_METHOD.to_owned(),
+        timeout_nano: ctx.timeout_nano,
+        metadata: ttrpc::context::to_pb(ctx.metadata.clone()),
+        ..Default::default()
+    };
+    // Add the size of the payload field (tag, length and content) without encoding the event.
+    let payload = req.compute_size();
+    let size =
+        request.compute_size() + 1 + protobuf::rt::compute_raw_varint64_size(payload) + payload;
+    size > ttrpc::proto::MESSAGE_LENGTH_MAX as u64
+}
+
+/// Connect to the unix socket at `address`, waiting at most `timeout` if its listen backlog is
+/// full.
+#[cfg(target_os = "linux")]
+fn connect_unix_timeout(address: &str, timeout: Duration) -> Result<OwnedFd> {
+    use nix::{
+        errno::Errno,
+        sys::{
+            socket::{
+                connect, setsockopt, socket, sockopt::SendTimeout, AddressFamily, SockFlag,
+                SockType, UnixAddr,
+            },
+            time::TimeVal,
+        },
+    };
+
+    let start = Instant::now();
+    let path = address.strip_prefix("unix://").unwrap_or(address);
+    let addr = UnixAddr::new(path)?;
+    let fd = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC,
+        None,
+    )?;
+    loop {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        // A zero send timeout would mean no timeout.
+        if remaining.as_micros() == 0 {
+            return Err(Error::DeadlineExceeded(format!("connect {path}")));
+        }
+        // On Linux the send timeout also limits connect(). A non-blocking connect() is no use
+        // here: with a full backlog it fails at once, with nothing to poll for.
+        let limit = TimeVal::new(remaining.as_secs() as _, remaining.subsec_micros() as _);
+        setsockopt(&fd, SendTimeout, &limit)?;
+        match connect(fd.as_raw_fd(), &addr) {
+            Ok(()) => break,
+            // Interrupted, or timed out, which the check above catches.
+            Err(Errno::EINTR | Errno::EAGAIN) => {}
+            Err(e) => return Err(io_error!(e, "connect {}", path)(e.into())),
+        }
+    }
+    // The timeout is only for connect(), not for later writes.
+    setsockopt(&fd, SendTimeout, &TimeVal::new(0, 0))?;
+    Ok(fd)
 }
 
 fn retry_time(item: &Item) -> Instant {
@@ -348,7 +478,6 @@ mod tests {
     use client::{
         api::{Empty, ForwardRequest},
         events::task::TaskOOM,
-        protobuf::Message,
     };
     use ttrpc::Server;
 
@@ -484,6 +613,14 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
             publish_oom(&publisher, "kept").unwrap();
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "kept");
+
+            // A caller whose client was already replaced gets the new one without connecting,
+            // which would fail here. A caller with the current client has to connect.
+            let timeout = Duration::from_secs(1);
+            assert!(publisher.inner.reconnect(0, timeout).is_ok());
+            assert_eq!(publisher.inner.client.lock().unwrap().0, 1);
+            assert!(publisher.inner.reconnect(1, timeout).is_err());
+            assert_eq!(publisher.inner.client.lock().unwrap().0, 1);
         }
         server.shutdown();
     }
@@ -733,6 +870,277 @@ mod tests {
             "publish took {elapsed:?}"
         );
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), SLOW);
+        server.shutdown();
+    }
+
+    /// Publish an event with `timeout` on a new thread, and return how to wait for its result.
+    #[cfg(target_os = "linux")]
+    fn publish_in_thread(
+        publisher: &Arc<RemotePublisher>,
+        timeout: Duration,
+    ) -> mpsc::Receiver<Result<()>> {
+        let publisher = publisher.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let ctx = ttrpc::context::with_duration(timeout);
+            let _ = tx.send(publisher.publish(ctx, "/tasks/oom", "ns1", Box::new(TaskOOM::new())));
+        });
+        rx
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_reconnect_bounded() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let path = test_address(&tmpdir);
+        let (tx, rx) = mpsc::channel();
+        let (server, publisher) = connected_publisher(&path, &tx, &rx);
+        let publisher = Arc::new(publisher);
+        stop_server(server, &path);
+
+        // A containerd that doesn't accept connections, with a full listen backlog.
+        let listener = UnixListener::bind(&path).unwrap();
+        nix::sys::socket::listen(&listener, nix::sys::socket::Backlog::new(0).unwrap()).unwrap();
+        let _queued = UnixStream::connect(&path).unwrap();
+
+        // While one publisher is stuck connecting, another still fails after its own timeout.
+        let long = publish_in_thread(&publisher, Duration::from_secs(60));
+        assert!(long.recv_timeout(Duration::from_millis(200)).is_err());
+        let short = publish_in_thread(&publisher, Duration::from_millis(200));
+        let res = short.recv_timeout(Duration::from_secs(10));
+        assert!(res.expect("publish ignored its timeout").is_err());
+        assert!(matches!(long.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        // Closing the listener fails the pending connect.
+        drop(listener);
+        assert!(long.recv_timeout(Duration::from_secs(10)).unwrap().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_reconnect_unix_url() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let path = test_address(&tmpdir);
+        let (tx, rx) = mpsc::channel();
+        let server = start_server(&path, &tx);
+        let publisher = RemotePublisher::new(format!("unix://{path}")).unwrap();
+        publish_oom(&publisher, "before").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "before");
+
+        server.shutdown();
+        let server = start_server(&path, &tx);
+        publish_oom(&publisher, "after").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "after");
+        server.shutdown();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_connect_timeout_cleared() {
+        use nix::sys::{
+            socket::{getsockopt, sockopt::SendTimeout},
+            time::TimeVal,
+        };
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let path = test_address(&tmpdir);
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // The timeout is only for connecting: later writes must not fail because of it.
+        let fd = connect_unix_timeout(&path, Duration::from_secs(1)).unwrap();
+        assert_eq!(getsockopt(&fd, SendTimeout).unwrap(), TimeVal::new(0, 0));
+    }
+
+    #[test]
+    fn test_remaining_timeout() {
+        let mut ctx = ttrpc::context::with_duration(Duration::from_secs(5));
+        ctx.add("key".to_owned(), "value".to_owned());
+        assert!(with_remaining_timeout(&ctx, Duration::ZERO).is_none());
+        let resend = with_remaining_timeout(&ctx, Duration::from_secs(3)).unwrap();
+        assert_eq!(resend.timeout_nano, 3_000_000_000);
+        assert_eq!(resend.metadata, ctx.metadata);
+    }
+
+    #[test]
+    fn test_error_classes() {
+        let status = ttrpc::get_status(ttrpc::Code::INVALID_ARGUMENT, "rejected");
+        // (error, is a connection error, is retryable)
+        let cases = [
+            (ttrpc::Error::Socket("closed".to_owned()), true, true),
+            (ttrpc::Error::LocalClosed, true, true),
+            (ttrpc::Error::RemoteClosed, true, true),
+            (ttrpc::Error::Eof, true, true),
+            (ttrpc::Error::Others("timeout".to_owned()), false, true),
+            (ttrpc::Error::RpcStatus(status), false, false),
+        ];
+        for (err, connection, retryable) in cases {
+            assert_eq!(is_connection_error(&err), connection, "{err:?}");
+            assert_eq!(is_retryable(&err), retryable, "{err:?}");
+        }
+    }
+
+    /// An event as the retry thread gets it, already requeued `count` times.
+    fn oom_item(container_id: &str, count: u32) -> Item {
+        let mut msg = TaskOOM::new();
+        msg.set_container_id(container_id.to_owned());
+        let mut req = ForwardRequest::new();
+        let envelope = req.mut_envelope();
+        envelope.set_topic("/tasks/oom".to_owned());
+        envelope.set_event(convert_to_any(Box::new(msg)).unwrap());
+        let ctx = with_default_timeout(Context::default());
+        Item { ctx, req, count }
+    }
+
+    #[test]
+    fn test_pending_limit_and_order() {
+        #[cfg(unix)]
+        let tmpdir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let path = test_address(&tmpdir);
+        #[cfg(windows)]
+        let path = "\\\\.\\pipe\\test-pipe-pending-limit".to_string();
+        let (tx, rx) = mpsc::channel();
+        let (server, publisher) = connected_publisher(&path, &tx, &rx);
+
+        // Three events arrive long before the first one is due, with room for two: the third is
+        // dropped, and the others are sent in the order they came.
+        let (requeue, receiver) = mpsc::sync_channel(3);
+        for id in ["first", "second", "third"] {
+            requeue.try_send(oom_item(id, MAX_REQUEUE)).ok().unwrap();
+        }
+        drop(requeue);
+        publisher.inner.process_queue(receiver, 2);
+
+        assert_eq!(rx.try_recv().unwrap(), "first");
+        assert_eq!(rx.try_recv().unwrap(), "second");
+        assert!(rx.try_recv().is_err());
+        server.shutdown();
+    }
+
+    #[test]
+    fn test_requeue_never_blocks() {
+        #[cfg(unix)]
+        let tmpdir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let path = test_address(&tmpdir);
+        #[cfg(windows)]
+        let path = "\\\\.\\pipe\\test-pipe-requeue-full".to_string();
+        let (tx, rx) = mpsc::channel();
+        let (server, mut publisher) = connected_publisher(&path, &tx, &rx);
+        // A retry queue with room for one event, that nothing takes events from.
+        let (requeue, requeued) = mpsc::sync_channel(1);
+        publisher.requeue = requeue;
+        stop_server(server, &path);
+
+        let (done_tx, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            // The second event finds the queue full, and the third finds it closed.
+            assert!(publish_oom(&publisher, "queued").is_err());
+            assert!(publish_oom(&publisher, "full").is_err());
+            let queued: Vec<_> = requeued.try_iter().collect();
+            drop(requeued);
+            assert!(publish_oom(&publisher, "closed").is_err());
+            done_tx.send(queued.len()).unwrap();
+        });
+        let queued = done.recv_timeout(Duration::from_secs(20));
+        assert_eq!(queued.expect("publish blocked on the retry queue"), 1);
+    }
+
+    #[test]
+    fn test_requeued_timeout_capped() {
+        #[cfg(unix)]
+        let tmpdir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let path = test_address(&tmpdir);
+        #[cfg(windows)]
+        let path = "\\\\.\\pipe\\test-pipe-timeout-capped".to_string();
+        let (tx, rx) = mpsc::channel();
+        let (server, publisher) = connected_publisher(&path, &tx, &rx);
+
+        stop_server(server, &path);
+        let mut msg = TaskOOM::new();
+        msg.set_container_id(SLOW.to_owned());
+        let ctx = ttrpc::context::with_duration(FORWARD_TIMEOUT * 20);
+        assert!(publisher
+            .publish(ctx, "/tasks/oom", "ns1", Box::new(msg))
+            .is_err());
+
+        // The first retry gets no answer within FORWARD_TIMEOUT. The server only records the event
+        // if it is then retried, which means that the caller's longer timeout wasn't used.
+        let server = start_server(&path, &tx);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), SLOW);
+        server.shutdown();
+    }
+
+    #[test]
+    fn test_max_timeout() {
+        let max = Duration::from_secs(5);
+        for (timeout, expected) in [(1, 1), (5, 5), (60, 5)] {
+            let ctx = ttrpc::context::with_duration(Duration::from_secs(timeout));
+            let expected = Duration::from_secs(expected).as_nanos() as i64;
+            assert_eq!(with_max_timeout(ctx, max).timeout_nano, expected);
+        }
+    }
+
+    #[test]
+    fn test_oversized_not_requeued() {
+        #[cfg(unix)]
+        let tmpdir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let path = test_address(&tmpdir);
+        #[cfg(windows)]
+        let path = "\\\\.\\pipe\\test-pipe-oversized".to_string();
+        let (tx, rx) = mpsc::channel();
+        let (server, mut publisher) = connected_publisher(&path, &tx, &rx);
+        // Receive the requeued events here instead of in the retry thread.
+        let (requeue, requeued) = mpsc::sync_channel(1);
+        publisher.requeue = requeue;
+
+        let id = "a".repeat(ttrpc::proto::MESSAGE_LENGTH_MAX);
+        assert!(publish_oom(&publisher, &id).is_err());
+        assert!(requeued.try_recv().is_err());
+        server.shutdown();
+    }
+
+    #[test]
+    fn test_is_oversized_matches_client() {
+        #[cfg(unix)]
+        let tmpdir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let path = test_address(&tmpdir);
+        #[cfg(windows)]
+        let path = "\\\\.\\pipe\\test-pipe-oversized-limit".to_string();
+        let mut server = create_server(&path, None);
+        server.start().unwrap();
+        #[cfg(windows)]
+        wait_socket_working(&path, 5, 5).unwrap();
+        let client = EventsClient::new(RemotePublisher::connect(&path).unwrap());
+
+        let mut ctx = ttrpc::context::with_duration(Duration::from_secs(60));
+        ctx.add("key".to_owned(), "value".to_owned());
+        let request = |len: usize| {
+            let mut req = ForwardRequest::new();
+            let envelope = req.mut_envelope();
+            envelope.set_topic("/tasks/oom".to_owned());
+            envelope.set_namespace("a".repeat(len));
+            req
+        };
+        // Find the largest event that is not oversized: the client must agree on both sides.
+        let (mut fits, mut over) = (0, ttrpc::proto::MESSAGE_LENGTH_MAX);
+        while over - fits > 1 {
+            let mid = (fits + over) / 2;
+            if is_oversized(&ctx, &request(mid)) {
+                over = mid;
+            } else {
+                fits = mid;
+            }
+        }
+        client.forward(ctx.clone(), &request(fits)).unwrap();
+        match client.forward(ctx, &request(over)) {
+            Err(ttrpc::Error::Others(e)) => assert!(e.contains("exceed maximum"), "{e}"),
+            res => panic!("expected a size error, got {res:?}"),
+        }
         server.shutdown();
     }
 
