@@ -1279,6 +1279,65 @@ mod tests {
         assert_eq!(event.exit_status, 5);
     }
 
+    /// Once a process is reaped its pid is free for another one, whose exit must
+    /// be recorded for that one and leave the old one's record alone.
+    #[tokio::test]
+    async fn exit_of_reused_pid() {
+        async fn set_pid(shim: &TestShim, id: &str, exec_id: &str, pid: i32) {
+            let mut container = shim.task.container_mut(id).await.expect("container");
+            if exec_id.is_empty() {
+                container.init.pid = pid;
+            } else {
+                container.processes.get_mut(exec_id).expect("exec").pid = pid;
+            }
+        }
+
+        let mut shim = TestShim::new().await;
+        shim.start_container("c").await;
+        // Several old ones, as processes are searched in no particular order.
+        let old = [
+            ("old1", ""),
+            ("old2", ""),
+            ("old3", ""),
+            ("c", "e1"),
+            ("c", "e2"),
+            ("c", "e3"),
+        ];
+        let reused = next_fake_pid();
+        for (id, exec_id) in old {
+            let pid = match exec_id {
+                "" => shim.start_container(id).await,
+                _ => shim.start_exec(id, exec_id).await,
+            };
+            shim.exit_process(pid, 0).await;
+            set_pid(&shim, id, exec_id, reused).await;
+        }
+
+        // The exit of a process that isn't a container's is recorded for none of
+        // them: the next event is the one of "sync".
+        let subject = Subject::Pid(reused);
+        let exit_code = 137;
+        shim.exits.send(ExitEvent { subject, exit_code }).unwrap();
+        let pid = shim.start_container("sync").await;
+        let event = shim.exit_process(pid, 1).await;
+        assert_eq!((event.id.as_str(), event.exit_status), ("sync", 1));
+
+        shim.start_exec("c", "new-exec").await;
+        set_pid(&shim, "c", "new-exec", reused).await;
+        let event = shim.exit_process(reused, 5).await;
+        assert_eq!((event.id.as_str(), event.exit_status), ("new-exec", 5));
+
+        shim.start_container("new").await;
+        set_pid(&shim, "new", "", reused).await;
+        let event = shim.exit_process(reused, 6).await;
+        assert_eq!((event.id.as_str(), event.exit_status), ("new", 6));
+
+        for (id, exec_id) in old {
+            let state = shim.task.state(&ctx(), state_request(id, exec_id)).await;
+            assert_eq!(state.expect("state").exit_status, 0, "{id} {exec_id}");
+        }
+    }
+
     #[tokio::test]
     async fn start_after_exit() {
         let mut shim = TestShim::new().await;

@@ -178,8 +178,9 @@ pub(crate) async fn process_exits(
                     let bundle = cont.bundle().to_string();
                     let container_id = cont.id().to_string();
                     let mut change_process: Vec<&mut (dyn Process + Send + Sync)> = Vec::new();
-                    // pid belongs to container init process
-                    if cont.init.pid == pid {
+                    // pid belongs to container init process, unless it exited before:
+                    // its pid may have been reused since. The same goes for the others.
+                    if cont.init.pid == pid && cont.init.exited_at.is_none() {
                         // Reap the container's children ourselves unless it has a
                         // private PID namespace, in which case the kernel does it.
                         if should_kill_all_on_exit(&bundle).await {
@@ -190,7 +191,10 @@ pub(crate) async fn process_exits(
                         change_process.push(&mut cont.init);
                     } else {
                         // pid belongs to container common process
-                        if let Some((_, p)) = cont.processes.iter_mut().find(|(_, p)| p.pid == pid)
+                        if let Some((_, p)) = cont
+                            .processes
+                            .iter_mut()
+                            .find(|(_, p)| p.pid == pid && p.exited_at.is_none())
                         {
                             change_process.push(p as &mut (dyn Process + Send + Sync));
                         }
