@@ -34,6 +34,7 @@ fn main() {
             "vendor/github.com/containerd/containerd/api/types/introspection.proto",
             #[cfg(feature = "sandbox")]
             "vendor/github.com/containerd/containerd/api/types/platform.proto",
+            "vendor/github.com/containerd/containerd/api/types/sandbox.proto",
         ],
         false,
     );
