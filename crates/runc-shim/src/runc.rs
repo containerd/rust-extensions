@@ -17,7 +17,6 @@
 #[cfg(target_os = "linux")]
 use std::sync::RwLock;
 use std::{
-    convert::TryFrom,
     os::{
         fd::OwnedFd,
         unix::{io::AsRawFd, prelude::ExitStatusExt},
@@ -45,9 +44,9 @@ use containerd_shim::{
     Error, Result,
 };
 use log::{debug, error};
+use nix::errno::Errno;
 #[cfg(target_os = "linux")]
 use nix::sys::resource::{getrlimit, rlim_t, setrlimit, Resource::RLIMIT_NOFILE};
-use nix::{sys::signal::kill, unistd::Pid};
 use oci_spec::runtime::{LinuxResources, Process};
 use runc::{io::Io, Command, Runc, Spawner};
 use tokio::{
@@ -480,10 +479,8 @@ impl ProcessLifecycle<ExecProcess> for RuncExecLifecycle {
         } else {
             let pid = p.pid;
             let kill_future = tokio::task::spawn_blocking(move || {
-                kill(
-                    Pid::from_raw(pid),
-                    nix::sys::signal::Signal::try_from(signal as i32).unwrap(),
-                )
+                // Not nix's kill, whose Signal has neither 0 nor the real-time signals.
+                Errno::result(unsafe { libc::kill(pid, signal as i32) }).map(drop)
             });
 
             match tokio::time::timeout(std::time::Duration::from_secs(3), kill_future).await {

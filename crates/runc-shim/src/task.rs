@@ -941,6 +941,16 @@ mod tests {
         }
     }
 
+    /// Makes `pid` that of the container's init process, or of its exec `exec_id`.
+    async fn set_pid(shim: &TestShim, id: &str, exec_id: &str, pid: i32) {
+        let mut container = shim.task.container_mut(id).await.expect("container");
+        if exec_id.is_empty() {
+            container.init.pid = pid;
+        } else {
+            container.processes.get_mut(exec_id).expect("exec").pid = pid;
+        }
+    }
+
     fn kill_request(id: &str, signal: u32, all: bool) -> KillRequest {
         KillRequest {
             id: id.to_string(),
@@ -1283,15 +1293,6 @@ mod tests {
     /// be recorded for that one and leave the old one's record alone.
     #[tokio::test]
     async fn exit_of_reused_pid() {
-        async fn set_pid(shim: &TestShim, id: &str, exec_id: &str, pid: i32) {
-            let mut container = shim.task.container_mut(id).await.expect("container");
-            if exec_id.is_empty() {
-                container.init.pid = pid;
-            } else {
-                container.processes.get_mut(exec_id).expect("exec").pid = pid;
-            }
-        }
-
         let mut shim = TestShim::new().await;
         shim.start_container("c").await;
         // Several old ones, as processes are searched in no particular order.
@@ -1684,6 +1685,42 @@ mod tests {
         let calls = shim.runc.calls_for("kill");
         assert_eq!(calls.len(), 1, "expected exactly one runc kill");
         assert_eq!(calls[0], ["kill", "--all", "kill-args", "15"]);
+    }
+
+    /// An exec is signalled without the runtime, with any signal the kernel knows.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn kill_exec_signals() {
+        let shim = TestShim::new().await;
+        shim.start_container("c").await;
+        shim.start_exec("c", "e1").await;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep");
+        set_pid(&shim, "c", "e1", child.id() as i32).await;
+        let kill = async |signal| {
+            let mut req = kill_request("c", signal, false);
+            req.exec_id = "e1".to_string();
+            shim.task.kill(&ctx(), req).await
+        };
+
+        let invalid = kill(65).await;
+        let probe = kill(0).await;
+        let running = child.try_wait().unwrap().is_none();
+        let sigrtmin = libc::SIGRTMIN();
+        let real_time = kill(sigrtmin as u32).await;
+        if real_time.is_err() {
+            child.kill().unwrap();
+        }
+        let status = child.wait().unwrap();
+
+        let err = invalid.expect_err("there is no signal 65").to_string();
+        assert!(err.contains("EINVAL") && !err.contains("panicked"), "{err}");
+        probe.expect("signal 0");
+        assert!(running, "signal 0 only checks that the process is there");
+        real_time.expect("a real-time signal");
+        assert_eq!(status.signal(), Some(sigrtmin));
     }
 
     // ===========================================================================
