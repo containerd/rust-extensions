@@ -22,6 +22,7 @@ mod cgroup_memory;
 mod common;
 mod console;
 mod container;
+mod containers;
 mod info;
 mod processes;
 mod runc;

@@ -13,7 +13,7 @@
    See the License for the specific language governing permissions and
    limitations under the License.
 */
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use containerd_shim::{
@@ -41,10 +41,14 @@ use log::{debug, info, warn};
 use oci_spec::runtime::LinuxResources;
 use runc::Spawner;
 use tokio::sync::{
-    mpsc::Sender, RwLock, RwLockMappedWriteGuard, RwLockReadGuard, RwLockWriteGuard,
+    mpsc::Sender, OwnedRwLockMappedWriteGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard,
 };
 
-use crate::container::Container;
+use crate::{
+    container::Container,
+    containers::{Containers, Slot},
+    service::record_exits,
+};
 type EventSender = Sender<(String, Box<dyn MessageDyn>)>;
 
 #[cfg(target_os = "linux")]
@@ -75,10 +79,7 @@ use crate::cgroup_memory;
 pub struct TaskService {
     /// How the OCI runtime binary is launched.
     spawner: Arc<dyn Spawner + Send + Sync>,
-    // In comparison, a Mutex does not distinguish between readers or writers that acquire the lock,
-    // therefore causing any tasks waiting for the lock to become available to yield.
-    // An RwLock will allow any number of readers to acquire the lock as long as a writer is not holding the lock.
-    pub containers: Arc<RwLock<HashMap<String, Container>>>,
+    pub containers: Containers,
     pub namespace: String,
     pub exit: Arc<ExitSignal>,
     pub tx: EventSender,
@@ -93,38 +94,27 @@ impl TaskService {
     ) -> Self {
         Self {
             spawner,
-            containers: Arc::new(RwLock::new(Default::default())),
+            containers: Containers::default(),
             namespace: ns.to_string(),
             exit,
             tx,
         }
     }
 
-    pub async fn container_mut(
-        &self,
-        id: &str,
-    ) -> TtrpcResult<RwLockMappedWriteGuard<'_, Container>> {
-        let mut containers = self.containers.write().await;
-        containers.get_mut(id).ok_or_else(|| {
-            ttrpc::Error::RpcStatus(ttrpc::get_status(
-                ttrpc::Code::NOT_FOUND,
-                format!("can not find container by id {}", id),
-            ))
-        })?;
-        let container = RwLockWriteGuard::map(containers, |m| m.get_mut(id).unwrap());
-        Ok(container)
+    fn slot(&self, id: &str) -> TtrpcResult<Slot> {
+        self.containers.get(id).ok_or_else(|| not_found(id))
     }
 
-    pub async fn container(&self, id: &str) -> TtrpcResult<RwLockReadGuard<'_, Container>> {
-        let containers = self.containers.read().await;
-        containers.get(id).ok_or_else(|| {
-            ttrpc::Error::RpcStatus(ttrpc::get_status(
-                ttrpc::Code::NOT_FOUND,
-                format!("can not find container by id {}", id),
-            ))
-        })?;
-        let container = RwLockReadGuard::map(containers, |m| m.get(id).unwrap());
-        Ok(container)
+    pub async fn container_mut(&self, id: &str) -> TtrpcResult<ContainerMut> {
+        lock_mut(self.slot(id)?, id).await
+    }
+
+    pub async fn container(
+        &self,
+        id: &str,
+    ) -> TtrpcResult<OwnedRwLockReadGuard<Option<Container>, Container>> {
+        let slot = self.slot(id)?.read_owned().await;
+        OwnedRwLockReadGuard::try_map(slot, Option::as_ref).map_err(|_| not_found(id))
     }
 
     pub async fn send_event(&self, event: impl Event) {
@@ -134,6 +124,20 @@ impl TaskService {
             .await
             .unwrap_or_else(|e| warn!("send {} to publisher: {}", topic, e));
     }
+}
+
+type ContainerMut = OwnedRwLockMappedWriteGuard<Option<Container>, Container>;
+
+async fn lock_mut(slot: Slot, id: &str) -> TtrpcResult<ContainerMut> {
+    let slot = slot.write_owned().await;
+    OwnedRwLockWriteGuard::try_map(slot, Option::as_mut).map_err(|_| not_found(id))
+}
+
+fn not_found(id: &str) -> ttrpc::Error {
+    ttrpc::Error::RpcStatus(ttrpc::get_status(
+        ttrpc::Code::NOT_FOUND,
+        format!("can not find container by id {}", id),
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -202,19 +206,20 @@ impl Task for TaskService {
         req: CreateTaskRequest,
     ) -> TtrpcResult<CreateTaskResponse> {
         info!("Create request for {:?}", &req);
-        // Note: Get containers here is for getting the lock,
-        // to make sure no other threads manipulate the containers metadata;
         let ns = self.namespace.as_str();
         let id = req.id.as_str();
         let mut resp = CreateTaskResponse::new();
-        let pid = {
-            let mut containers = self.containers.write().await;
-            let container = Container::create(ns, &req, self.spawner.clone()).await?;
-            let pid = container.pid().await as u32;
-            resp.pid = pid;
-            containers.insert(id.to_string(), container);
-            pid
+        let Some((reservation, exits)) = self.containers.reserve(id) else {
+            return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
+                ttrpc::Code::ALREADY_EXISTS,
+                format!("container {} already exists", id),
+            )));
         };
+        tokio::spawn(record_exits(reservation.slot(), exits, self.tx.clone()));
+        let container = Container::create(ns, &req, self.spawner.clone()).await?;
+        let pid = container.pid().await as u32;
+        resp.pid = pid;
+        reservation.fill(container);
 
         // Watch for OOM kills on cgroup v2 from Create, as the Go shim does: on
         // a normal create the init process is already in the container's cgroup
@@ -298,8 +303,9 @@ impl Task for TaskService {
     async fn delete(&self, _ctx: &TtrpcContext, req: DeleteRequest) -> TtrpcResult<DeleteResponse> {
         info!("Delete request for {:?}", &req);
         let exec_id_opt = Some(req.exec_id()).filter(|id| !id.is_empty());
+        let slot = self.slot(req.id())?;
         let (id, io_tasks, exited, deleted) = {
-            let mut container = self.container_mut(req.id()).await?;
+            let mut container = lock_mut(slot.clone(), req.id()).await?;
             let id = container.id().to_string();
             let exited = container
                 .get_process(exec_id_opt)?
@@ -310,10 +316,13 @@ impl Task for TaskService {
             (id, io_tasks, exited, container.delete(exec_id_opt).await)
         };
         if deleted.is_ok() && exec_id_opt.is_none() {
-            self.containers.write().await.remove(req.id());
+            // Locked anew, which lets exits already waiting for the lock be recorded.
+            let mut container = slot.write().await;
+            *container = None;
+            self.containers.remove(req.id(), &slot);
         }
         // Release the fifos once the process is gone, as containerd waits on
-        // them after a successful Delete. This runs outside the containers
+        // them after a successful Delete. This runs outside the container's
         // lock, as the drains can take a while, and together, so they overlap.
         if deleted.is_ok() || exited {
             let shutdowns: Vec<_> = io_tasks
@@ -529,8 +538,7 @@ impl Task for TaskService {
 
     async fn shutdown(&self, _ctx: &TtrpcContext, _req: ShutdownRequest) -> TtrpcResult<Empty> {
         debug!("Shutdown request");
-        let containers = self.containers.read().await;
-        if !containers.is_empty() {
+        if !self.containers.is_empty() {
             return Ok(Empty::new());
         }
         self.exit.signal();
@@ -577,8 +585,9 @@ mod tests {
     use oci_spec::runtime::{Process, Spec};
     use runc::{Command, Spawner};
     use tempfile::TempDir;
-    use tokio::sync::mpsc::{
-        channel, error::TryRecvError, unbounded_channel, Receiver, UnboundedSender,
+    use tokio::sync::{
+        mpsc::{channel, error::TryRecvError, unbounded_channel, Receiver, UnboundedSender},
+        Semaphore,
     };
 
     use crate::{service::process_exits, task::TaskService};
@@ -607,6 +616,8 @@ mod tests {
         failures: HashMap<String, String>,
         /// Pid `create` reports, instead of a fake one.
         create_pid: Option<i32>,
+        /// Calls that block until released, by subcommand and container.
+        holds: Vec<(String, String, Arc<Semaphore>)>,
     }
 
     /// A [`Spawner`] that records invocations and simulates the side effects the
@@ -633,6 +644,30 @@ mod tests {
         #[cfg(target_os = "linux")]
         fn set_create_pid(&self, pid: i32) {
             self.state.lock().unwrap().create_pid = Some(pid);
+        }
+
+        /// Makes `subcommand` for container `id` block until a permit is added
+        /// to the semaphore returned.
+        fn hold(&self, subcommand: &str, id: &str) -> Arc<Semaphore> {
+            let gate = Arc::new(Semaphore::new(0));
+            let hold = (subcommand.to_string(), id.to_string(), gate.clone());
+            self.state.lock().unwrap().holds.push(hold);
+            gate
+        }
+
+        /// Waits until `subcommand` has been called for container `id`.
+        async fn called(&self, subcommand: &str, id: &str) {
+            let called = || {
+                let calls = self.calls_for(subcommand);
+                calls.iter().any(|argv| argv.iter().any(|arg| arg == id))
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !called() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{subcommand} was never called"));
         }
 
         /// Sets what `runc ps` reports.
@@ -692,12 +727,20 @@ mod tests {
             let subcommand = tail_from_subcommand(&argv)[0].clone();
             let pid_file = flag_value(&argv, "--pid-file");
 
-            let (failure, create_pid) = {
+            let (failure, create_pid, hold) = {
                 let mut state = self.state.lock().unwrap();
                 let failure = state.failures.get(&subcommand).cloned();
+                let hold = state
+                    .holds
+                    .iter()
+                    .find(|(held, id, _)| *held == subcommand && argv.contains(id))
+                    .map(|(_, _, gate)| gate.clone());
                 state.calls.push(argv);
-                (failure, state.create_pid)
+                (failure, state.create_pid, hold)
             };
+            if let Some(gate) = hold {
+                gate.acquire().await.unwrap().forget();
+            }
             let pid = match create_pid {
                 Some(pid) if subcommand == "create" => pid,
                 _ => next_fake_pid(),
@@ -777,7 +820,7 @@ mod tests {
             // registered anywhere; `process_exits` only passes it to an unsubscribe
             // call on its way out, and ids issued by the real monitor start at 0.
             let (exits, rx) = unbounded_channel();
-            process_exits(Subscription { id: -1, rx }, &task, tx).await;
+            process_exits(Subscription { id: -1, rx }, &task).await;
 
             Self {
                 task,
@@ -1222,10 +1265,8 @@ mod tests {
         // Linux-only, so this runs on every platform. `wait_while_paused_rpc`
         // pauses through the RPC.
         shim.task
-            .containers
-            .write()
+            .container_mut("paused-wait")
             .await
-            .get_mut("paused-wait")
             .expect("container")
             .init
             .state = Status::PAUSED;
@@ -1277,6 +1318,24 @@ mod tests {
         );
         assert_eq!(event.pid, exec_pid as u32);
         assert_eq!(event.exit_status, 5);
+    }
+
+    /// The init's exit takes along what it leaves behind in a PID namespace
+    /// that isn't its own.
+    #[tokio::test]
+    async fn init_exit_kills_the_rest() {
+        let mut shim = TestShim::new().await;
+        let mut spec = Spec::default();
+        spec.set_linux(None);
+        let config = serde_json::to_string(&spec).unwrap();
+        std::fs::write(shim.bundle.path().join("config.json"), config).unwrap();
+        let pid = shim.start_container("shared").await;
+        shim.exit_process(pid, 0).await;
+
+        assert_eq!(
+            shim.runc.calls_for("kill"),
+            [["kill", "--all", "shared", "9"]]
+        );
     }
 
     /// Once a process is reaped its pid is free for another one, whose exit must
@@ -1395,6 +1454,225 @@ mod tests {
         assert_eq!(resp.exit_status, 7);
     }
 
+    /// Fails instead of hanging when a request waits for a held runtime call.
+    async fn prompt<T>(what: &str, call: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .unwrap_or_else(|_| panic!("{what} waited for the other container"))
+    }
+
+    /// While the runtime works on one container, requests for another are
+    /// served and its exits are published.
+    async fn assert_not_held_up(shim: &mut TestShim, id: &str, pid: i32) {
+        let context = ctx();
+        let state = shim.task.state(&context, state_request(id, ""));
+        prompt("state", state).await.expect("state");
+        prompt("exec", shim.start_exec(id, "e1")).await;
+        let event = prompt("exit", shim.exit_process(pid, 3)).await;
+        assert_eq!((event.id.as_str(), event.exit_status), (id, 3));
+        let deleted = shim.task.delete(&context, delete_request(id, ""));
+        prompt("delete", deleted).await.expect("delete");
+    }
+
+    #[tokio::test]
+    async fn slow_create() {
+        let mut shim = TestShim::new().await;
+        let pid = shim.start_container("other").await;
+        let gate = shim.runc.hold("create", "slow");
+        let creating = {
+            let (task, req) = (shim.task.clone(), shim.create_request("slow"));
+            tokio::spawn(async move { task.create(&ctx(), req).await })
+        };
+        shim.runc.called("create", "slow").await;
+
+        assert_not_held_up(&mut shim, "other", pid).await;
+
+        // The shim is still in use, though no container is complete.
+        shim.task
+            .shutdown(&ctx(), ShutdownRequest::default())
+            .await
+            .expect("shutdown");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), shim.exit.wait())
+                .await
+                .is_err(),
+            "the shim shut down while creating a container"
+        );
+
+        gate.add_permits(1);
+        creating.await.unwrap().expect("create");
+    }
+
+    #[tokio::test]
+    async fn slow_kill() {
+        let mut shim = TestShim::new().await;
+        let pid = shim.start_container("other").await;
+        let slow_pid = shim.start_container("slow").await;
+        let gate = shim.runc.hold("kill", "slow");
+        let killing = {
+            let task = shim.task.clone();
+            tokio::spawn(async move { task.kill(&ctx(), kill_request("slow", 9, false)).await })
+        };
+        shim.runc.called("kill", "slow").await;
+
+        assert_not_held_up(&mut shim, "other", pid).await;
+
+        gate.add_permits(1);
+        killing.await.unwrap().expect("kill");
+
+        // Having seen the other's exits, it still records its own.
+        let event = shim.exit_process(slow_pid, 9).await;
+        assert_eq!((event.id.as_str(), event.exit_status), ("slow", 9));
+    }
+
+    /// A process can exit before the runtime call that started it is over,
+    /// when the shim doesn't know its pid yet.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exit_during_create() {
+        let mut shim = TestShim::new().await;
+        let pid = next_fake_pid();
+        shim.runc.set_create_pid(pid);
+        let gate = shim.runc.hold("create", "early");
+        let creating = {
+            let (task, req) = (shim.task.clone(), shim.create_request("early"));
+            tokio::spawn(async move { task.create(&ctx(), req).await })
+        };
+        shim.runc.called("create", "early").await;
+        shim.exits
+            .send(ExitEvent {
+                subject: Subject::Pid(pid),
+                exit_code: 4,
+            })
+            .unwrap();
+        // Let the exit reach the container that is being created.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.add_permits(1);
+        creating.await.unwrap().expect("create");
+
+        let event = shim.await_event::<TaskExit>("/tasks/exit").await;
+        assert_eq!((event.pid, event.exit_status), (pid as u32, 4));
+    }
+
+    /// Exits during a Delete are recorded before the container goes, also when
+    /// other processes exit ahead of its own.
+    #[tokio::test]
+    async fn exit_during_delete() {
+        let mut shim = TestShim::new().await;
+        let pid = shim.start_container("gone").await;
+        let slot = shim.task.containers.get("gone").expect("container");
+        let gate = shim.runc.hold("delete", "gone");
+        let deleting = {
+            let task = shim.task.clone();
+            tokio::spawn(async move { task.delete(&ctx(), delete_request("gone", "")).await })
+        };
+        shim.runc.called("delete", "gone").await;
+        for (pid, exit_code) in [(next_fake_pid(), 0), (pid, 7)] {
+            let subject = Subject::Pid(pid);
+            shim.exits.send(ExitEvent { subject, exit_code }).unwrap();
+        }
+        // Let the exits reach the container that is being deleted.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shim.event_topics();
+        gate.add_permits(1);
+        deleting.await.unwrap().expect("delete");
+
+        assert_eq!(shim.event_topics(), ["/tasks/exit", "/tasks/delete"]);
+        assert!(
+            slot.read().await.is_none(),
+            "a request that waited would get the deleted container"
+        );
+    }
+
+    /// Requests that waited for a Create that fails find no container.
+    #[tokio::test]
+    async fn requests_during_failed_create() {
+        let shim = TestShim::new().await;
+        shim.runc.fail("create", "exit status 1");
+        let gate = shim.runc.hold("create", "never");
+        let creating = {
+            let (task, req) = (shim.task.clone(), shim.create_request("never"));
+            tokio::spawn(async move { task.create(&ctx(), req).await })
+        };
+        shim.runc.called("create", "never").await;
+        let state = {
+            let task = shim.task.clone();
+            tokio::spawn(async move { task.state(&ctx(), state_request("never", "")).await })
+        };
+        let kill = {
+            let task = shim.task.clone();
+            tokio::spawn(async move { task.kill(&ctx(), kill_request("never", 9, false)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!state.is_finished() && !kill.is_finished());
+
+        gate.add_permits(1);
+        creating.await.unwrap().expect_err("create should fail");
+        let err = state.await.unwrap().expect_err("state");
+        assert_eq!(code_of(&err), Some(Code::NOT_FOUND));
+        let err = kill.await.unwrap().expect_err("kill");
+        assert_eq!(code_of(&err), Some(Code::NOT_FOUND));
+    }
+
+    /// A request for a container that is being created waits for it, and a
+    /// second Create of it is refused without touching the first.
+    #[tokio::test]
+    async fn requests_during_create() {
+        let shim = TestShim::new().await;
+        let gate = shim.runc.hold("create", "c");
+        let creating = {
+            let (task, req) = (shim.task.clone(), shim.create_request("c"));
+            tokio::spawn(async move { task.create(&ctx(), req).await })
+        };
+        shim.runc.called("create", "c").await;
+
+        let context = ctx();
+        let again = shim.task.create(&context, shim.create_request("c"));
+        let err = prompt("create", again).await.expect_err("the id is in use");
+        assert_eq!(code_of(&err), Some(Code::ALREADY_EXISTS));
+
+        let state = {
+            let task = shim.task.clone();
+            tokio::spawn(async move { task.state(&ctx(), state_request("c", "")).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!state.is_finished(), "state answered for half a container");
+
+        gate.add_permits(1);
+        creating.await.unwrap().expect("create");
+        let state = state.await.unwrap().expect("state");
+        assert_eq!(state.status(), Status::CREATED);
+    }
+
+    /// A Create that fails, or whose request times out, gives its id back.
+    #[tokio::test]
+    async fn create_again() {
+        let shim = TestShim::new().await;
+        shim.runc.fail("create", "exit status 1");
+        shim.task
+            .create(&ctx(), shim.create_request("again"))
+            .await
+            .expect_err("create should fail");
+        shim.runc.state.lock().unwrap().failures.clear();
+
+        let gate = shim.runc.hold("create", "again");
+        let context = ctx();
+        let create = shim.task.create(&context, shim.create_request("again"));
+        // ttrpc drops the handler of a request that times out.
+        tokio::time::timeout(Duration::from_millis(50), create)
+            .await
+            .expect_err("create should be held");
+        let err = shim
+            .task
+            .state(&ctx(), state_request("again", ""))
+            .await
+            .expect_err("nothing was created");
+        assert_eq!(code_of(&err), Some(Code::NOT_FOUND));
+
+        gate.add_permits(1);
+        shim.start_container("again").await;
+    }
+
     // ===========================================================================
     // Delete
     // ===========================================================================
@@ -1448,6 +1726,46 @@ mod tests {
             .await
             .expect_err("deleted container should not resolve");
         assert_eq!(code_of(&err), Some(Code::NOT_FOUND));
+    }
+
+    /// A container that the runtime fails to delete can be deleted again.
+    #[tokio::test]
+    async fn delete_container_again() {
+        let mut shim = TestShim::new().await;
+        let pid = shim.start_container("busy").await;
+        shim.exit_process(pid, 0).await;
+        shim.runc.fail("delete", "device or resource busy");
+        shim.task
+            .delete(&ctx(), delete_request("busy", ""))
+            .await
+            .expect_err("delete should fail");
+        shim.runc.state.lock().unwrap().failures.clear();
+
+        shim.task
+            .delete(&ctx(), delete_request("busy", ""))
+            .await
+            .expect("the container is still there");
+    }
+
+    /// The task that records a container's exits ends with the container.
+    #[tokio::test]
+    async fn delete_ends_exit_recording() {
+        let mut shim = TestShim::new().await;
+        let pid = shim.start_container("done").await;
+        shim.exit_process(pid, 0).await;
+        let slot = Arc::downgrade(&shim.task.containers.get("done").expect("container"));
+        shim.task
+            .delete(&ctx(), delete_request("done", ""))
+            .await
+            .expect("delete");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while slot.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("something still holds the container");
     }
 
     #[tokio::test]
