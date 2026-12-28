@@ -28,7 +28,7 @@ doc = false
 containerd-shim = { path = "../shim", version = "0.13.0", features = ["async"] }
 libc.workspace = true
 log.workspace = true
-nix = { workspace = true, features = ["socket", "uio", "term", "signal"] }
+nix = { workspace = true, features = ["socket", "uio", "term"] }
 oci-spec = { workspace = true, features = ["runtime"] }
 runc = { path = "../runc", version = "0.5.0", features = ["async"] }
 serde = { workspace = true, features = ["derive", "std"] }
