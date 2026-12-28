@@ -90,8 +90,6 @@ impl Default for LoopInfo {
 const LOOP_CONTROL_PATH: &str = "/dev/loop-control";
 #[cfg(feature = "async")]
 const LOOP_DEV_FORMAT: &str = "/dev/loop";
-#[cfg(feature = "async")]
-const EBUSY_STRING: &str = "device or resource busy";
 const OVERLAY_LOWERDIR_PREFIX: &str = "lowerdir=";
 
 #[allow(dead_code)]
@@ -668,10 +666,11 @@ pub fn mount_rootfs(
     }
     let zero: MsFlags = MsFlags::empty();
     if flags.bitand(MsFlags::MS_REMOUNT).eq(&zero) || data.is_some() {
-        let lo_file: String;
+        // Kept open until it is mounted: closing it would detach the image.
+        let lo_dev: (String, File);
         let s = if lo_setup {
-            lo_file = setup_loop(source, loop_params)?;
-            Some(lo_file.as_str())
+            lo_dev = setup_loop(source, loop_params)?;
+            Some(lo_dev.0.as_str())
         } else {
             source
         };
@@ -709,20 +708,16 @@ pub fn mount_rootfs(
 }
 
 #[cfg(feature = "async")]
-fn setup_loop(source: Option<&str>, params: LoopParams) -> Result<String> {
+fn setup_loop(source: Option<&str>, params: LoopParams) -> Result<(String, File)> {
     let src = source.ok_or(other!("loop source is None"))?;
     for _ in 0..100 {
         let num = get_free_loop_dev()?;
         let loop_dev = format!("{}{}", LOOP_DEV_FORMAT, num);
         match setup_loop_dev(src, loop_dev.as_str(), &params) {
-            Ok(_) => return Ok(loop_dev),
-            Err(e) => {
-                if e.to_string().contains(EBUSY_STRING) {
-                    continue;
-                } else {
-                    return Err(e);
-                }
-            }
+            Ok(file) => return Ok((loop_dev, file)),
+            // Someone else took the device since.
+            Err(Error::Nix(nix::errno::Errno::EBUSY)) => continue,
+            Err(e) => return Err(e),
         }
     }
     Err(Error::Other(
@@ -1189,5 +1184,39 @@ mod tests {
             return;
         }
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// Images set up at the same time each get a device of their own, which
+    /// keeps the image for as long as it is open.
+    #[cfg(feature = "async")]
+    #[test]
+    fn test_setup_loop_concurrently() {
+        let setup = || {
+            let image = tempfile::NamedTempFile::new().expect("cannot create tempfile");
+            let params = LoopParams {
+                readonly: false,
+                auto_clear: true,
+                direct: false,
+            };
+            let result = setup_loop(image.path().to_str(), params);
+            (image, result)
+        };
+        let results: Vec<_> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..16).map(|_| s.spawn(setup)).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for (image, result) in &results {
+            if let Err(err) = result
+                && crate::error::is_permission_error(err)
+            {
+                eprintln!("skipping test_setup_loop_concurrently: {err}");
+                return;
+            }
+            let (dev, _file) = result.as_ref().expect("setup_loop");
+            let name = dev.trim_start_matches("/dev/");
+            let attached = std::fs::read_to_string(format!("/sys/block/{name}/loop/backing_file"))
+                .expect("the device has no image");
+            assert_eq!(Path::new(attached.trim_end()), image.path());
+        }
     }
 }

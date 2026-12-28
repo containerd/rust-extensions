@@ -41,10 +41,12 @@ use containerd_shim::{
     Config, DeleteResponse, Error, Flags, StartOpts,
 };
 use log::{debug, error, warn};
-use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::mpsc::{channel, Receiver, Sender, UnboundedReceiver};
 
 use crate::{
     common::{create_runc, has_shared_pid_namespace, GROUP_LABELS, INIT_PID_FILE},
+    container::Container,
+    containers::{Exit, Slot},
     info,
     processes::Process,
     runc::ShimExecutor,
@@ -152,83 +154,97 @@ impl Shim for Service {
         let (tx, rx) = channel(128);
         let exit_clone = self.exit.clone();
         let spawner = Arc::new(ShimExecutor::for_task_service());
-        let task = TaskService::new(&self.namespace, exit_clone, tx.clone(), spawner);
+        let task = TaskService::new(&self.namespace, exit_clone, tx, spawner);
         let s = monitor_subscribe(Topic::Pid)
             .await
             .expect("monitor subscribe failed");
-        process_exits(s, &task, tx).await;
+        process_exits(s, &task).await;
         forward(publisher, self.namespace.to_string(), rx).await;
         task
     }
 }
 
-pub(crate) async fn process_exits(
-    s: Subscription,
-    task: &TaskService,
-    tx: Sender<(String, Box<dyn MessageDyn>)>,
-) {
+/// Hands every exit to the containers, each of which records its own in
+/// [`record_exits`].
+pub(crate) async fn process_exits(s: Subscription, task: &TaskService) {
     let containers = task.containers.clone();
     let mut s = s;
     tokio::spawn(async move {
         while let Some(e) = s.rx.recv().await {
             if let Subject::Pid(pid) = e.subject {
                 debug!("receive exit event: {}", &e);
-                let exit_code = e.exit_code;
-                for (_k, cont) in containers.write().await.iter_mut() {
-                    let bundle = cont.bundle().to_string();
-                    let container_id = cont.id().to_string();
-                    let mut change_process: Vec<&mut (dyn Process + Send + Sync)> = Vec::new();
-                    // pid belongs to container init process, unless it exited before:
-                    // its pid may have been reused since. The same goes for the others.
-                    if cont.init.pid == pid && cont.init.exited_at.is_none() {
-                        // Reap the container's children ourselves unless it has a
-                        // private PID namespace, in which case the kernel does it.
-                        if should_kill_all_on_exit(&bundle).await {
-                            cont.kill(None, 9, true).await.unwrap_or_else(|e| {
-                                error!("failed to kill init's children: {}", e)
-                            });
-                        }
-                        change_process.push(&mut cont.init);
-                    } else {
-                        // pid belongs to container common process
-                        if let Some((_, p)) = cont
-                            .processes
-                            .iter_mut()
-                            .find(|(_, p)| p.pid == pid && p.exited_at.is_none())
-                        {
-                            change_process.push(p as &mut (dyn Process + Send + Sync));
-                        }
-                    }
-                    let process_len = change_process.len();
-                    for process in change_process {
-                        // set exit for process
-                        process.set_exited(exit_code).await;
-                        let code = process.exit_code().await;
-                        let exited_at = process.exited_at().await;
-                        // publish event
-                        let ts = convert_to_timestamp(exited_at);
-                        let event = TaskExit {
-                            container_id: container_id.clone(),
-                            id: process.id().await.to_string(),
-                            pid: process.pid().await as u32,
-                            exit_status: code as u32,
-                            exited_at: Some(ts).into(),
-                            ..Default::default()
-                        };
-                        let topic = event.topic();
-                        tx.send((topic.to_string(), Box::new(event)))
-                            .await
-                            .unwrap_or_else(|e| warn!("send {} to publisher: {}", topic, e));
-                    }
-                    //if process has been find , no need to keep search
-                    if process_len != 0 {
-                        break;
-                    }
-                }
+                containers.notify_exit(Exit {
+                    pid,
+                    code: e.exit_code,
+                });
             }
         }
         monitor_unsubscribe(s.id).await.unwrap_or_default();
     });
+}
+
+/// Records and publishes the exits of one container's processes, until the
+/// container is removed.
+pub(crate) async fn record_exits(
+    slot: Slot,
+    mut exits: UnboundedReceiver<Exit>,
+    tx: Sender<(String, Box<dyn MessageDyn>)>,
+) {
+    while let Some(exit) = exits.recv().await {
+        let mut slot = slot.write().await;
+        // Record all that are queued: a Delete under way lets go of the lock
+        // only once more before the container is gone.
+        let mut next = Some(exit);
+        while let Some(exit) = next {
+            if let Some(cont) = slot.as_mut() {
+                record_exit(cont, exit, &tx).await;
+            }
+            next = exits.try_recv().ok();
+        }
+    }
+}
+
+/// Records and publishes `exit` if it is that of one of the container's
+/// processes. One that exited before doesn't count, as its pid may have been
+/// reused since.
+async fn record_exit(cont: &mut Container, exit: Exit, tx: &Sender<(String, Box<dyn MessageDyn>)>) {
+    let is_exiting = |pid, exited_at: Option<_>| pid == exit.pid && exited_at.is_none();
+    let bundle = cont.bundle().to_string();
+    let container_id = cont.id().to_string();
+    let process: &mut (dyn Process + Send + Sync) =
+        if is_exiting(cont.init.pid, cont.init.exited_at) {
+            // Reap the container's children ourselves unless it has a
+            // private PID namespace, in which case the kernel does it.
+            if should_kill_all_on_exit(&bundle).await {
+                cont.kill(None, 9, true)
+                    .await
+                    .unwrap_or_else(|e| error!("failed to kill init's children: {}", e));
+            }
+            &mut cont.init
+        } else if let Some(p) = cont
+            .processes
+            .values_mut()
+            .find(|p| is_exiting(p.pid, p.exited_at))
+        {
+            p
+        } else {
+            return;
+        };
+    process.set_exited(exit.code).await;
+    let event = TaskExit {
+        container_id,
+        id: process.id().await.to_string(),
+        pid: process.pid().await as u32,
+        exit_status: process.exit_code().await as u32,
+        exited_at: Some(convert_to_timestamp(process.exited_at().await)).into(),
+        ..Default::default()
+    };
+    // Sent under the lock, so that it comes before the TaskDelete of a
+    // Delete that waits for it.
+    let topic = event.topic();
+    tx.send((topic.to_string(), Box::new(event)))
+        .await
+        .unwrap_or_else(|e| warn!("send {} to publisher: {}", topic, e));
 }
 
 async fn forward(
