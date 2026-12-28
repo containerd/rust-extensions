@@ -35,14 +35,7 @@ use containerd_shim_protos::{
 use futures::stream::{poll_fn, BoxStream, SelectAll, StreamExt};
 use libc::{SIGCHLD, SIGINT, SIGPIPE, SIGTERM};
 use log::{debug, error, info, warn};
-use nix::{
-    errno::Errno,
-    sys::{
-        signal::Signal,
-        wait::{self, WaitPidFlag, WaitStatus},
-    },
-    unistd::Pid,
-};
+use nix::sys::signal::Signal;
 use tokio::{io::AsyncWriteExt, process::Command};
 use tokio_util::sync::CancellationToken;
 
@@ -458,29 +451,12 @@ async fn handle_signals(signals: Signals) {
             }
             SIGCHLD => loop {
                 // Note: see comment at the counterpart in synchronous/mod.rs for details.
-                match wait::waitpid(Some(Pid::from_raw(-1)), Some(WaitPidFlag::WNOHANG)) {
-                    Ok(WaitStatus::Exited(pid, status)) => {
-                        monitor_notify_by_pid(pid.as_raw(), status)
-                            .await
-                            .unwrap_or_else(|e| error!("failed to send exit event {}", e))
-                    }
-                    Ok(WaitStatus::Signaled(pid, sig, _)) => {
-                        debug!("child {} terminated({})", pid, sig);
-                        let exit_code = 128 + sig as i32;
-                        monitor_notify_by_pid(pid.as_raw(), exit_code)
-                            .await
-                            .unwrap_or_else(|e| error!("failed to send signal event {}", e))
-                    }
-                    Ok(WaitStatus::StillAlive) => {
-                        break;
-                    }
-                    Err(Errno::ECHILD) => {
-                        break;
-                    }
-                    Err(e) => {
-                        warn!("error occurred in signal handler: {}", e);
-                    }
-                    _ => {}
+                match reap::reap_child() {
+                    Ok(Some((pid, exit_code))) => monitor_notify_by_pid(pid, exit_code)
+                        .await
+                        .unwrap_or_else(|e| error!("failed to send exit event {}", e)),
+                    Ok(None) => break,
+                    Err(e) => warn!("error occurred in signal handler: {}", e),
                 }
             },
             _ => {
@@ -584,6 +560,38 @@ mod tests {
 
         if let Err(err) = handle.await {
             panic!("{:?}", err);
+        }
+    }
+
+    /// The exit of a child reaches subscribers whatever signal terminated it.
+    #[tokio::test]
+    async fn exit_events() {
+        use std::{process::Command, time::Duration};
+
+        use libc::SIGCHLD;
+
+        use crate::{
+            asynchronous::{handle_signals, monitor::monitor_subscribe, signal_stream, Signals},
+            monitor::{Subject, Topic},
+            reap::tests::{in_own_process, EXITS},
+        };
+
+        if !in_own_process() {
+            return;
+        }
+
+        let signals = Signals::from_iter([signal_stream(SIGCHLD).unwrap()]);
+        tokio::spawn(handle_signals(signals));
+        let mut exits = monitor_subscribe(Topic::Pid).await.unwrap();
+        for (script, code) in EXITS {
+            #[allow(clippy::zombie_processes)] // handle_signals reaps it.
+            let child = Command::new("sh").args(["-c", script]).spawn().unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(5), exits.rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no exit event for {script:?}"))
+                .unwrap();
+            assert!(matches!(event.subject, Subject::Pid(pid) if pid == child.id() as i32));
+            assert_eq!(event.exit_code, *code, "{script:?}");
         }
     }
 

@@ -80,14 +80,7 @@ use crate::{
 cfg_unix! {
     use crate::parse_sockaddr;
     use libc::{SIGCHLD, SIGINT, SIGPIPE, SIGTERM};
-    use nix::{
-        errno::Errno,
-        sys::{
-            signal::Signal,
-            wait::{self, WaitPidFlag, WaitStatus},
-        },
-        unistd::Pid,
-    };
+    use nix::sys::signal::Signal;
     use signal_hook::iterator::Signals;
     use std::os::unix::fs::FileTypeExt;
     use std::{convert::TryFrom, fs, path::Path};
@@ -420,28 +413,14 @@ fn handle_signals(mut _signals: Option<AppSignals>) {
                     }
                     SIGCHLD => loop {
                         // Note that this thread sticks to child even it is suspended.
-                        match wait::waitpid(Some(Pid::from_raw(-1)), Some(WaitPidFlag::WNOHANG)) {
-                            Ok(WaitStatus::Exited(pid, status)) => {
-                                monitor::monitor_notify_by_pid(pid.as_raw(), status)
+                        match reap::reap_child() {
+                            Ok(Some((pid, exit_code))) => {
+                                monitor::monitor_notify_by_pid(pid, exit_code)
                                     .unwrap_or_else(|e| error!("failed to send exit event {}", e))
                             }
-                            Ok(WaitStatus::Signaled(pid, sig, _)) => {
-                                debug!("child {} terminated({})", pid, sig);
-                                let exit_code = 128 + sig as i32;
-                                monitor::monitor_notify_by_pid(pid.as_raw(), exit_code)
-                                    .unwrap_or_else(|e| error!("failed to send signal event {}", e))
-                            }
-                            Ok(WaitStatus::StillAlive) => {
-                                break;
-                            }
-                            Err(Errno::ECHILD) => {
-                                break;
-                            }
-                            Err(e) => {
-                                // stick until all children will be successfully waited, even some unexpected error occurs.
-                                warn!("error occurred in signal handler: {}", e);
-                            }
-                            _ => {} // stick until exit
+                            Ok(None) => break,
+                            // stick until all children will be successfully waited, even some unexpected error occurs.
+                            Err(e) => warn!("error occurred in signal handler: {}", e),
                         }
                     },
                     _ => {
@@ -636,6 +615,36 @@ mod tests {
 
         if let Err(err) = handle.join() {
             panic!("{:?}", err);
+        }
+    }
+
+    /// The exit of a child reaches subscribers whatever signal terminated it.
+    #[cfg(unix)]
+    #[test]
+    fn exit_events() {
+        use std::time::Duration;
+
+        use crate::{
+            monitor::{Subject, Topic},
+            reap::tests::{in_own_process, EXITS},
+        };
+
+        if !in_own_process() {
+            return;
+        }
+
+        let signals = Signals::new([SIGCHLD]).unwrap();
+        thread::spawn(move || handle_signals(Some(AppSignals { signals })));
+        let exits = monitor::monitor_subscribe(Topic::Pid).unwrap();
+        for (script, code) in EXITS {
+            #[allow(clippy::zombie_processes)] // handle_signals reaps it.
+            let child = Command::new("sh").args(["-c", script]).spawn().unwrap();
+            let event = exits
+                .rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("no exit event for {script:?}"));
+            assert!(matches!(event.subject, Subject::Pid(pid) if pid == child.id() as i32));
+            assert_eq!(event.exit_code, *code, "{script:?}");
         }
     }
 
