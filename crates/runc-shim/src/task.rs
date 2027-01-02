@@ -1371,6 +1371,47 @@ mod tests {
         );
     }
 
+    /// An exec keeps its id until it is deleted. A second Exec with that id is
+    /// refused, and leaves the first one alone.
+    #[tokio::test]
+    async fn exec_id_in_use() {
+        let mut shim = TestShim::new().await;
+        shim.start_container("exec-id").await;
+        let pid = shim.start_exec("exec-id", "e1").await;
+        shim.event_topics();
+
+        let err = shim
+            .task
+            .exec(&ctx(), exec_request("exec-id", "e1"))
+            .await
+            .expect_err("the id is in use");
+        assert_eq!(code_of(&err), Some(Code::ALREADY_EXISTS));
+        assert!(shim.event_topics().is_empty(), "no exec was added");
+
+        let state = shim
+            .task
+            .state(&ctx(), state_request("exec-id", "e1"))
+            .await
+            .expect("state");
+        assert_eq!(state.pid, pid as u32);
+
+        shim.exit_process(pid, 7).await;
+        let err = shim
+            .task
+            .exec(&ctx(), exec_request("exec-id", "e1"))
+            .await
+            .expect_err("an exited exec still has its id");
+        assert_eq!(code_of(&err), Some(Code::ALREADY_EXISTS));
+
+        let deleted = shim
+            .task
+            .delete(&ctx(), delete_request("exec-id", "e1"))
+            .await
+            .expect("delete");
+        assert_eq!(deleted.exit_status, 7);
+        shim.start_exec("exec-id", "e1").await;
+    }
+
     #[tokio::test]
     async fn start_exited_exec() {
         let mut shim = TestShim::new().await;
