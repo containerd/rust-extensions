@@ -24,6 +24,7 @@ use containerd_shim::{
         api::{CreateTaskRequest, ExecProcessRequest, ProcessInfo, StateResponse},
         protobuf::{well_known_types::any::Any, EnumOrUnknown, Message, MessageDyn},
         shim::oci::ProcessDetails,
+        ttrpc,
     },
     Error,
 };
@@ -146,7 +147,15 @@ impl Container {
         })
     }
 
+    /// Registers a new exec process. Its id must not be in use: an exec keeps
+    /// its id until it is deleted, even after it exits.
     pub fn exec(&mut self, req: ExecProcessRequest) -> Result<()> {
+        if self.processes.contains_key(&req.exec_id) {
+            return Err(Error::Ttrpc(ttrpc::Error::RpcStatus(ttrpc::get_status(
+                ttrpc::Code::ALREADY_EXISTS,
+                format!("exec {} already exists", req.exec_id),
+            ))));
+        }
         let spec = get_spec_from_request(&req)?;
         let stdio = Stdio::new(&req.stdin, &req.stdout, &req.stderr, req.terminal);
         let lifecycle = self.init.lifecycle.exec_lifecycle(self.id(), spec);
